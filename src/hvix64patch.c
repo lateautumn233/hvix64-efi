@@ -162,6 +162,21 @@ static void LogHex(const char* label, UINT64 v) {
   LogWrite(buf, n);
 }
 
+static UINTN AppendLogText(char* buf, UINTN n, UINTN capacity, const char* text) {
+  while (*text && n < capacity) buf[n++] = *text++;
+  return n;
+}
+
+static UINTN AppendLogHex(char* buf, UINTN n, UINTN capacity, UINT64 value) {
+  if (capacity - n < 18) return n;
+  buf[n++] = '0'; buf[n++] = 'x';
+  for (INT32 i = 15; i >= 0; i--) {
+    UINTN nib = (UINTN)((value >> (i * 4)) & 0xF);
+    buf[n++] = (char)(nib < 10 ? ('0' + nib) : ('A' + nib - 10));
+  }
+  return n;
+}
+
 //
 // Deferred log buffer for callbacks invoked inside winload.efi Application
 // Context (custom CR3/GDT), where calling UEFI Boot Services (gBS/gST/Fat.efi)
@@ -227,6 +242,29 @@ static void FlushDeferredLog(void) {
   if (gDeferredLogLen > 0) {
     LogWrite(gDeferredLog, gDeferredLogLen);
   }
+}
+
+static void LogBlLdrCall(UINTN callNo, UINT32 status, UINT64 outArg,
+                         UINT64 entry, UINT64 imageBase, UINT32 imageSize,
+                         BOOLEAN hvixCandidate) {
+  char buf[256];
+  UINTN n = 0;
+  n = AppendLogText(buf, n, sizeof(buf) - 2, "[hvix64patch] BlLdrLoadImage call=");
+  n = AppendLogHex(buf, n, sizeof(buf) - 2, callNo);
+  n = AppendLogText(buf, n, sizeof(buf) - 2, " status=");
+  n = AppendLogHex(buf, n, sizeof(buf) - 2, status);
+  n = AppendLogText(buf, n, sizeof(buf) - 2, " a9=");
+  n = AppendLogHex(buf, n, sizeof(buf) - 2, outArg);
+  n = AppendLogText(buf, n, sizeof(buf) - 2, " entry=");
+  n = AppendLogHex(buf, n, sizeof(buf) - 2, entry);
+  n = AppendLogText(buf, n, sizeof(buf) - 2, " base=");
+  n = AppendLogHex(buf, n, sizeof(buf) - 2, imageBase);
+  n = AppendLogText(buf, n, sizeof(buf) - 2, " size=");
+  n = AppendLogHex(buf, n, sizeof(buf) - 2, imageSize);
+  n = AppendLogText(buf, n, sizeof(buf) - 2, " hvix_candidate=");
+  if (n < sizeof(buf) - 2) buf[n++] = hvixCandidate ? '1' : '0';
+  buf[n++] = '\r'; buf[n++] = '\n';
+  DeferredWrite(buf, n);
 }
 
 static BOOLEAN IsValidPtr(UINT64 p) {
@@ -477,6 +515,11 @@ typedef EFI_STATUS (EFIAPI *BL_LDR_LOAD_IMAGE)(HV_LDR_ARG_LIST);
 static void* gBlLdrEntry = NULL;
 static UINT8 gBlLdrBackup[sizeof(gHookTemplate)] = {0};
 static void* gPatchedHvixBase = NULL;
+static UINTN gBlLdrCallCount = 0;
+static UINTN gBlLdrLoggedCallCount = 0;
+static BOOLEAN gBlLdrTraceLimitLogged = FALSE;
+
+#define BL_LDR_TRACE_LIMIT 128
 
 typedef struct {
   UINT8  pad0[0x30];
@@ -491,49 +534,85 @@ static BOOLEAN LooksLikeHvix64(void* ImageBase, NT_HEADERS* nt) {
   return nt->OptionalHeader.SizeOfImage == 0x415000;
 }
 
-static void PatchHvix64(void* EntryPtr) {
-  if (!IsValidPtr((UINT64)(UINTN)EntryPtr)) return;
+static BOOLEAN PatchHvix64(void* EntryPtr) {
+  if (!IsValidPtr((UINT64)(UINTN)EntryPtr)) {
+    DeferredLogStr("[hvix64patch] BlLdrLoadImage returned a null/invalid entry");
+    return FALSE;
+  }
   KLDR_ENTRY_MIN* e = (KLDR_ENTRY_MIN*)EntryPtr;
-  if (!IsValidPtr((UINT64)(UINTN)e->DllBase)) return;
+  if (!IsValidPtr((UINT64)(UINTN)e->DllBase)) {
+    DeferredLogHex("[hvix64patch] loaded entry has null/invalid DllBase, entry ", (UINT64)(UINTN)EntryPtr);
+    return FALSE;
+  }
   NT_HEADERS* nt = PeHeaders(e->DllBase);
-  if (!nt) return;
-  if (!LooksLikeHvix64(e->DllBase, nt)) return;
+  if (!nt) {
+    DeferredLogHex("[hvix64patch] loaded image has invalid PE headers, base ", (UINT64)(UINTN)e->DllBase);
+    return FALSE;
+  }
+  if (!LooksLikeHvix64(e->DllBase, nt)) return FALSE;
   if (e->DllBase == gPatchedHvixBase) {
     DeferredLogHex("[hvix64patch] hvix64.exe already patched at base ", (UINT64)(UINTN)e->DllBase);
-    return;
+    return TRUE;
   }
   DeferredLogHex("[hvix64patch] hvix64 image base ", (UINT64)(UINTN)e->DllBase);
 
   SECTION_HEADER* text = FindSection(nt, ".text");
-  if (!text) { DeferredLogStr("[hvix64patch] hvix64 .text not found"); return; }
+  if (!text) { DeferredLogStr("[hvix64patch] hvix64 .text not found"); return TRUE; }
 
   UINT32 sizeImage = nt->OptionalHeader.SizeOfImage;
   UINT32 textRva = text->VirtualAddress;
   UINT32 textSize = text->VirtualSize ? text->VirtualSize : text->SizeOfRawData;
-  if (textRva >= sizeImage) return;
+  if (textRva >= sizeImage) {
+    DeferredLogHex("[hvix64patch] hvix64 .text RVA outside image, RVA ", textRva);
+    return TRUE;
+  }
   if (textSize > sizeImage - textRva) textSize = sizeImage - textRva;
 
   UINT32 rva = 0;
   UINT8* call = (UINT8*)HvFindMsr150Call((HV_U8*)e->DllBase, textRva, textSize, sizeImage, &rva);
   if (!call) {
     DeferredLogStr("[hvix64patch] hvix64 MSR 0x150 policy call not found (unsupported build)");
-    return;
+    return TRUE;
   }
 
   const UINT8 nops[5] = {0x90,0x90,0x90,0x90,0x90};
   WriteWp(call, nops, 5);
   gPatchedHvixBase = e->DllBase;
   DeferredLogHex("[hvix64patch] hvix64.exe patched at RVA ", rva);
+  return TRUE;
 }
 
 static EFI_STATUS EFIAPI HookedBlLdrLoadImage(HV_LDR_ARG_LIST) {
+  UINTN callNo = ++gBlLdrCallCount;
   UninstallHook(gBlLdrEntry, gBlLdrBackup);
+  if (callNo == 1) DeferredLogStr("[hvix64patch] BlLdrLoadImage hook entered");
   EFI_STATUS st = ((BL_LDR_LOAD_IMAGE)gBlLdrEntry)(HV_LDR_ARG_FWD);
   InstallHook(gBlLdrEntry, (void*)&HookedBlLdrLoadImage, gBlLdrBackup);
-  if (((INT32)(UINT32)st >= 0) && IsValidPtr(a9)) {
-    void* entry = *(void**)(UINTN)a9;
-    if (IsValidPtr((UINT64)(UINTN)entry)) PatchHvix64(entry);
+
+  UINT32 ntStatus = (UINT32)st;
+  BOOLEAN ok = ((INT32)ntStatus >= 0);
+  UINT64 entry = 0;
+  UINT64 imageBase = 0;
+  UINT32 imageSize = 0;
+  BOOLEAN hvixCandidate = FALSE;
+  if (ok && IsValidPtr(a9)) {
+    entry = (UINT64)*(void**)(UINTN)a9;
+    if (IsValidPtr(entry)) {
+      KLDR_ENTRY_MIN* loaded = (KLDR_ENTRY_MIN*)(UINTN)entry;
+      imageBase = (UINT64)(UINTN)loaded->DllBase;
+      imageSize = loaded->SizeOfImage;
+      hvixCandidate = PatchHvix64((void*)(UINTN)entry);
+    }
   }
+
+  if (gBlLdrLoggedCallCount < BL_LDR_TRACE_LIMIT || hvixCandidate) {
+    if (gBlLdrLoggedCallCount < BL_LDR_TRACE_LIMIT) gBlLdrLoggedCallCount++;
+    LogBlLdrCall(callNo, ntStatus, a9, entry, imageBase, imageSize, hvixCandidate);
+  } else if (!gBlLdrTraceLimitLogged) {
+    gBlLdrTraceLimitLogged = TRUE;
+    DeferredLogStr("[hvix64patch] BlLdrLoadImage trace capped at 128 calls");
+  }
+
   return st;
 }
 
