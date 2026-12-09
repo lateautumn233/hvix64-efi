@@ -7,15 +7,22 @@ typedef struct {
   UINT32 SizeOfImage;
 } KLDR_MIN;
 
-#define FAKE_IMAGE_SIZE   0x415000U
-#define FAKE_E_LFANEW     0x80U
-#define FAKE_NT           FAKE_E_LFANEW
-#define FAKE_OPT          (FAKE_NT + 4 + 20)
-#define FAKE_SEC          (FAKE_OPT + 0xF0)
-#define FAKE_TEXT_VA      0x200000U
-#define FAKE_TEXT_VSIZE   0x200000U
-#define FAKE_CALL_RVA     0x33E512U
-#define FAKE_TARGET_RVA   0x300000U
+#define FAKE_IMAGE_SIZE      0x415000U
+#define FAKE_E_LFANEW        0x80U
+#define FAKE_NT              FAKE_E_LFANEW
+#define FAKE_OPT             (FAKE_NT + 4 + 20)
+#define FAKE_SEC             (FAKE_OPT + 0xF0)
+#define FAKE_RDATA_VA        0x1000U
+#define FAKE_RDATA_VSIZE     0x1000U
+#define FAKE_RANGE_TBL_RVA   0x1100U
+#define FAKE_DATA_VA         0x2000U
+#define FAKE_DATA_VSIZE      0x1000U
+#define FAKE_MASK_TBL_RVA    0x2000U
+#define FAKE_POLICY_TBL_RVA  0x2100U
+#define FAKE_TEXT_VA         0x200000U
+#define FAKE_TEXT_VSIZE      0x200000U
+#define FAKE_CALL_RVA        0x33E512U
+#define FAKE_TARGET_RVA      0x300000U
 
 static UINT8 gFakeHvix64[FAKE_IMAGE_SIZE];
 static KLDR_MIN gFakeEntry;
@@ -28,6 +35,17 @@ static void W16(UINT8* p, UINT16 v) { p[0] = (UINT8)v; p[1] = (UINT8)(v >> 8); }
 static void W32(UINT8* p, UINT32 v) {
   p[0] = (UINT8)v; p[1] = (UINT8)(v >> 8); p[2] = (UINT8)(v >> 16); p[3] = (UINT8)(v >> 24);
 }
+static void W64(UINT8* p, UINT64 v) {
+  W32(p, (UINT32)v);
+  W32(p + 4, (UINT32)(v >> 32));
+}
+
+static void WriteSectionHeader(UINT8* sec, const char* name, UINT32 vsize, UINT32 va) {
+  for (UINTN i = 0; i < 8; i++) sec[i] = 0;
+  for (UINTN i = 0; i < 8 && name[i]; i++) sec[i] = (UINT8)name[i];
+  W32(sec + 8, vsize);
+  W32(sec + 12, va);
+}
 
 /* Emit `call rel32` from callRva to targetRva inside the fake image. */
 static void EmitCall(UINT8* img, UINT32 callRva, UINT32 targetRva) {
@@ -36,7 +54,28 @@ static void EmitCall(UINT8* img, UINT32 callRva, UINT32 targetRva) {
   W32(img + callRva + 1, rel);
 }
 
-/* Build a minimal PE64 image whose .text contains the hvix64 MSR call group. */
+/* Emit a synthetic HvSetMsrPolicy body referencing the static MSR tables. */
+static void EmitFakeSetMsrPolicy(UINT8* p, UINT32 fnRva) {
+  UINT32 o = fnRva;
+  /* mov r10d, 3 (hi = entryCount - 1) */
+  p[o++] = 0x41; p[o++] = 0xBA; W32(p + o, 3U); o += 4;
+  /* mov ebx, dword ptr [rdi + 8*r11 + FAKE_RANGE_TBL_RVA] */
+  p[o++] = 0x42; p[o++] = 0x8B; p[o++] = 0x9C; p[o++] = 0xDF;
+  W32(p + o, FAKE_RANGE_TBL_RVA); o += 4;
+  /* cmp dword ptr [rdi + 8*r11 + FAKE_RANGE_TBL_RVA + 4], ecx */
+  p[o++] = 0x42; p[o++] = 0x39; p[o++] = 0x8C; p[o++] = 0xDF;
+  W32(p + o, FAKE_RANGE_TBL_RVA + 4U); o += 4;
+  /* mov word ptr [rdi + 2*r11 + FAKE_POLICY_TBL_RVA], r8w */
+  p[o++] = 0x66; p[o++] = 0x46; p[o++] = 0x89; p[o++] = 0x84; p[o++] = 0x5F;
+  W32(p + o, FAKE_POLICY_TBL_RVA); o += 4;
+  /* mov qword ptr [rdi + 8*r11 + FAKE_MASK_TBL_RVA], 6 */
+  p[o++] = 0x4A; p[o++] = 0xC7; p[o++] = 0x84; p[o++] = 0xDF;
+  W32(p + o, FAKE_MASK_TBL_RVA); o += 4;
+  W32(p + o, 6U); o += 4;
+  p[o++] = 0xC3;
+}
+
+/* Build a minimal PE64 image with static MSR tables and the MSR call group. */
 static void BuildFakeHvix64(void) {
   UINT8* p = gFakeHvix64;
   for (UINTN i = 0; i < sizeof(gFakeHvix64); i++) p[i] = 0;
@@ -48,22 +87,34 @@ static void BuildFakeHvix64(void) {
   /* NT headers */
   p[FAKE_NT + 0] = 'P'; p[FAKE_NT + 1] = 'E'; p[FAKE_NT + 2] = 0; p[FAKE_NT + 3] = 0;
   W16(p + FAKE_NT + 4, 0x8664);       /* Machine */
-  W16(p + FAKE_NT + 6, 1);            /* NumberOfSections */
+  W16(p + FAKE_NT + 6, 3);            /* NumberOfSections */
   W16(p + FAKE_NT + 16, 0xF0);        /* SizeOfOptionalHeader */
 
   /* Optional header (PE32+) */
   W16(p + FAKE_OPT + 0, 0x20B);
   W32(p + FAKE_OPT + 56, FAKE_IMAGE_SIZE);   /* SizeOfImage */
-  W32(p + FAKE_OPT + 60, 0x1000);             /* SizeOfHeaders */
-  W32(p + FAKE_OPT + 32, 0x1000);             /* SectionAlignment */
-  W32(p + FAKE_OPT + 36, 0x200);              /* FileAlignment */
+  W32(p + FAKE_OPT + 60, 0x1000);            /* SizeOfHeaders */
+  W32(p + FAKE_OPT + 32, 0x1000);            /* SectionAlignment */
+  W32(p + FAKE_OPT + 36, 0x200);             /* FileAlignment */
 
-  /* .text section header */
-  UINT8* sec = p + FAKE_SEC;
-  const char name[8] = {'.','t','e','x','t',0,0,0};
-  for (UINTN i = 0; i < 8; i++) sec[i] = (UINT8)name[i];
-  W32(sec + 8, FAKE_TEXT_VSIZE);       /* VirtualSize */
-  W32(sec + 12, FAKE_TEXT_VA);         /* VirtualAddress */
+  /* Section headers: .rdata, .data, .text */
+  WriteSectionHeader(p + FAKE_SEC + 0 * 40, ".rdata", FAKE_RDATA_VSIZE, FAKE_RDATA_VA);
+  WriteSectionHeader(p + FAKE_SEC + 1 * 40, ".data",  FAKE_DATA_VSIZE,  FAKE_DATA_VA);
+  WriteSectionHeader(p + FAKE_SEC + 2 * 40, ".text",  FAKE_TEXT_VSIZE,  FAKE_TEXT_VA);
+
+  /* Static MSR RangeTable, PolicyTable, and CpuMaskTable */
+  static const UINT32 starts[4] = {0x0000U, 0x0150U, 0x01AEU, 0x0650U};
+  static const UINT32 ends[4]   = {0x0000U, 0x0150U, 0x01AEU, 0x0651U};
+  static const UINT16 pols[4]   = {0x800BU, 0x800BU, 0x800BU, 0x848BU};
+  static const UINT64 masks[4]  = {0x6ULL,  0x6ULL,  0x2ULL,  0x2ULL};
+  for (UINTN i = 0; i < 4; i++) {
+    W32(p + FAKE_RANGE_TBL_RVA + i * 8, starts[i]);
+    W32(p + FAKE_RANGE_TBL_RVA + i * 8 + 4, ends[i]);
+    W16(p + FAKE_POLICY_TBL_RVA + i * 2, pols[i]);
+    W64(p + FAKE_MASK_TBL_RVA + i * 8, masks[i]);
+  }
+
+  EmitFakeSetMsrPolicy(p, FAKE_TARGET_RVA);
 
   /* MSR policy call group: 0x150 / 0x1ae / 0x650 / 0x651, all to one target. */
   UINT32 movEcx = FAKE_CALL_RVA - 5;

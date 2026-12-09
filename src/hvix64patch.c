@@ -4,7 +4,8 @@
 #define BY_PROTOCOL 2
 #define EFI_OPEN_PROTOCOL_GET_PROTOCOL 0x02
 
-// The MSR 0x150 policy call is located at runtime by pattern (see msr_scan.h);
+// The MSR 0x150/0x1ae/0x650/0x651 policy entries are located at runtime via the
+// HvSetMsrPolicy call group (see msr_scan.h) and patched directly in .data;
 // no build-specific RVA or image size is required.
 
 static EFI_SYSTEM_TABLE *gST = NULL;
@@ -183,7 +184,7 @@ static UINTN AppendLogHex(char* buf, UINTN n, UINTN capacity, UINT64 value) {
 // causes a page fault. Buffered entries are mirrored to COM1 if present and
 // flushed to \hvix64patch.log in ExitBootServices (back in Firmware Context).
 //
-static char gDeferredLog[16384];
+static char gDeferredLog[32768];
 static UINTN gDeferredLogLen = 0;
 static BOOLEAN gDeferredFlushed = FALSE;
 
@@ -458,6 +459,19 @@ static void* FindFunctionStart(void* ImageBase, NT_HEADERS* nt, void* Address) {
   return NULL;
 }
 
+static UINT32 FindFunctionSize(void* ImageBase, NT_HEADERS* nt, UINT32 TargetRva) {
+  SECTION_HEADER* pd = FindSection(nt, ".pdata");
+  if (!pd) return 0;
+  RUNTIME_FUNCTION* rf = (RUNTIME_FUNCTION*)((UINT8*)ImageBase + pd->VirtualAddress);
+  UINT32 count = pd->VirtualSize / sizeof(RUNTIME_FUNCTION);
+  for (UINT32 i = 0; i < count; i++) {
+    if (rf[i].BeginAddress <= TargetRva && TargetRva < rf[i].EndAddress) {
+      return rf[i].EndAddress - TargetRva;
+    }
+  }
+  return 0;
+}
+
 static void* FindPatternFrom(void* ImageBase, NT_HEADERS* nt, UINTN Start, const UINT8* Pattern, UINTN PatternSize) {
   UINT8* start = (UINT8*)ImageBase;
   UINTN size = nt->OptionalHeader.SizeOfImage;
@@ -534,6 +548,28 @@ static BOOLEAN LooksLikeHvix64(void* ImageBase, NT_HEADERS* nt) {
   return nt->OptionalHeader.SizeOfImage == 0x415000;
 }
 
+static void LogMsrPatch(UINT32 msr, UINT32 idx, UINT16 oldPol, UINT16 newPol,
+                        UINT64 oldMask, UINT64 newMask, BOOLEAN hasMask) {
+  char buf[256];
+  UINTN n = 0;
+  n = AppendLogText(buf, n, sizeof(buf) - 2, "[hvix64patch] patched MSR ");
+  n = AppendLogHex(buf, n, sizeof(buf) - 2, msr);
+  n = AppendLogText(buf, n, sizeof(buf) - 2, " idx=");
+  n = AppendLogHex(buf, n, sizeof(buf) - 2, idx);
+  n = AppendLogText(buf, n, sizeof(buf) - 2, " pol=");
+  n = AppendLogHex(buf, n, sizeof(buf) - 2, oldPol);
+  n = AppendLogText(buf, n, sizeof(buf) - 2, "->");
+  n = AppendLogHex(buf, n, sizeof(buf) - 2, newPol);
+  if (hasMask) {
+    n = AppendLogText(buf, n, sizeof(buf) - 2, " mask=");
+    n = AppendLogHex(buf, n, sizeof(buf) - 2, oldMask);
+    n = AppendLogText(buf, n, sizeof(buf) - 2, "->");
+    n = AppendLogHex(buf, n, sizeof(buf) - 2, newMask);
+  }
+  buf[n++] = '\r'; buf[n++] = '\n';
+  DeferredWrite(buf, n);
+}
+
 static BOOLEAN PatchHvix64(void* EntryPtr) {
   if (!IsValidPtr((UINT64)(UINTN)EntryPtr)) {
     DeferredLogStr("[hvix64patch] BlLdrLoadImage returned a null/invalid entry");
@@ -568,17 +604,55 @@ static BOOLEAN PatchHvix64(void* EntryPtr) {
   }
   if (textSize > sizeImage - textRva) textSize = sizeImage - textRva;
 
-  UINT32 rva = 0;
-  UINT8* call = (UINT8*)HvFindMsr150Call((HV_U8*)e->DllBase, textRva, textSize, sizeImage, &rva);
+  UINT32 callRva = 0;
+  UINT8* call = (UINT8*)HvFindMsr150Call((HV_U8*)e->DllBase, textRva, textSize, sizeImage, &callRva);
   if (!call) {
     DeferredLogStr("[hvix64patch] hvix64 MSR 0x150 policy call not found (unsupported build)");
     return TRUE;
   }
 
-  const UINT8 nops[5] = {0x90,0x90,0x90,0x90,0x90};
-  WriteWp(call, nops, 5);
+  UINT32 fnRva = HvCallTargetRva((const HV_U8*)e->DllBase, call);
+  UINT32 fnSize = FindFunctionSize(e->DllBase, nt, fnRva);
+  HV_MSR_TABLES tables;
+  if (!HvLocateMsrTables((const HV_U8*)e->DllBase, textRva, textSize, sizeImage,
+                         callRva, fnRva, fnSize, &tables)) {
+    DeferredLogStr("[hvix64patch] hvix64 MSR policy tables not found (unsupported build)");
+    return TRUE;
+  }
+
+  DeferredLogHex("[hvix64patch] hvix64 MSR 0x150 call RVA ", tables.CallRva);
+  DeferredLogHex("[hvix64patch] hvix64 HvSetMsrPolicy RVA ", tables.SetPolicyFnRva);
+  DeferredLogHex("[hvix64patch] hvix64 MSR range table RVA ", tables.RangeTableRva);
+  DeferredLogHex("[hvix64patch] hvix64 MSR policy table RVA ", tables.PolicyTableRva);
+  DeferredLogHex("[hvix64patch] hvix64 MSR mask table RVA ", tables.CpuMaskTableRva);
+  DeferredLogHex("[hvix64patch] hvix64 MSR entry count ", tables.EntryCount);
+
+  static const UINT32 targetMsrs[4] = {0x150U, 0x1AEU, 0x650U, 0x651U};
+  for (UINTN i = 0; i < 4; i++) {
+    UINT32 idx = 0;
+    if (!HvFindMsrRangeIndex((const HV_U8*)e->DllBase, tables.RangeTableRva,
+                             tables.EntryCount, targetMsrs[i], &idx)) {
+      continue;
+    }
+    UINT8* polPtr = (UINT8*)e->DllBase + tables.PolicyTableRva + (UINTN)idx * 2;
+    UINT16 oldPol = HvReadU16(polPtr);
+    UINT16 newPol = (UINT16)HV_MSR_POLICY_PASS_THROUGH;
+    WriteWp(polPtr, &newPol, sizeof(newPol));
+
+    UINT64 oldMask = 0;
+    UINT64 newMask = 0;
+    BOOLEAN hasMask = (tables.CpuMaskTableRva != 0);
+    if (hasMask) {
+      UINT8* maskPtr = (UINT8*)e->DllBase + tables.CpuMaskTableRva + (UINTN)idx * 8;
+      oldMask = HvReadU64(maskPtr);
+      newMask = oldMask | HV_MSR_CPUMASK_ALL_INTEL;
+      WriteWp(maskPtr, &newMask, sizeof(newMask));
+    }
+    LogMsrPatch(targetMsrs[i], idx, oldPol, newPol, oldMask, newMask, hasMask);
+  }
+
   gPatchedHvixBase = e->DllBase;
-  DeferredLogHex("[hvix64patch] hvix64.exe patched at RVA ", rva);
+  DeferredLogStr("[hvix64patch] hvix64.exe MSR policy table patched (4 MSRs)");
   return TRUE;
 }
 

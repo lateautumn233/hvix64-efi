@@ -106,8 +106,13 @@ EFI_STATUS EFIAPI UefiMain(EFI_HANDLE ImageHandle, EFI_SYSTEM_TABLE* SystemTable
   UINT32 SizeOfImage = *(UINT32*)((UINT8*)Entry + 0x40);
   Print(L"[hvtest] checking patched fake hvix64\r\n");
   if (SizeOfImage != 0x415000) { Print(L"[hvtest] bad size\r\n"); return EFI_DEVICE_ERROR; }
-  BOOLEAN ok = TRUE;
-  for (UINTN i = 0; i < 5; i++) if (Base[0x33E512 + i] != 0x90) ok = FALSE;
+  BOOLEAN ok = (Base[0x33E512] == 0xE8);
+  const UINT16* pols = (const UINT16*)(Base + 0x2100);
+  const UINT64* masks = (const UINT64*)(Base + 0x2000);
+  if (pols[0] != 0x800B) ok = FALSE;
+  for (UINTN i = 1; i < 4; i++) {
+    if (pols[i] != 0x801B || masks[i] != 0x6ULL) ok = FALSE;
+  }
   Print(ok ? L"[hvtest] PASS: BlLdrLoadImage hook patched hvix64\r\n" : L"[hvtest] FAIL: patch missing\r\n");
   return ok ? EFI_SUCCESS : EFI_DEVICE_ERROR;
 }

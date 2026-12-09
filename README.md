@@ -1,6 +1,6 @@
 ﻿# hvix64 Runtime Patcher（UEFI 驱动）
 
-在启用 Hyper-V 的 Intel 主机上，于 Windows 启动过程中修改 `hvix64.exe` 的内存映像，使 MSR `0x150`（Intel OC Mailbox）不再被 Hyper-V 拦截，供 Intel XTU 直接访问。补丁只作用于本次启动的内存映像，不修改磁盘上的 `hvix64.exe`，也不需要每次开机重新生成补丁文件。
+在启用 Hyper-V 的 Intel 主机上，于 Windows 启动过程中修改 `hvix64.exe` 内存映像中的静态 MSR 策略表，使 MSR `0x150`（Intel OC Mailbox）及 `0x1ae` / `0x650` / `0x651` 对 Root 分区完整放行读写（`0x801B`），供 HWiNFO 查询与 Intel XTU 访问。补丁只作用于本次启动的内存映像，不修改磁盘上的 `hvix64.exe`，也不需要每次开机重新生成补丁文件。技术原理与旧版失效分析见 [docs/msr-0x150-analysis.md](docs/msr-0x150-analysis.md)。
 
 ## 适用环境
 
@@ -38,8 +38,8 @@
    - `[hvix64patch] driver active (runtime hvix64 patcher)`
    - `[hvix64patch] hooked bootmgfw!ImgArchStartBootApplication`
    - 随后 Windows 正常启动。
-5. 进入 Windows 后打开 Intel XTU，直接调整电压/频率。
-6. 也可查看本次启动结果：优先在 Windows ESP 根目录的 `hvix64patch.log`（通常是 `E:\hvix64patch.log`）；如果 ESP 上没有驱动文件，则日志在 U 盘根目录。正常应包含 `hvix64.exe patched at RVA 0x...`；若是 `unsupported build`，说明该 `hvix64.exe` 版本的结构不受支持。
+5. 进入 Windows 后即可在 HWiNFO 中正常查询电压偏移（`WRMSR/RDMSR 0x150` 已透传）；若还需在 Intel XTU / ThrottleStop 中写入负电压偏移（降压），请同时确保主板 BIOS 中的 **Undervolt Protection** 与 **Overclocking Lock** 已关闭。
+6. 也可查看本次启动结果：优先在 Windows ESP 根目录的 `hvix64patch.log`（通常是 `E:\hvix64patch.log`）；如果 ESP 上没有驱动文件，则日志在 U 盘根目录。正常应包含 `hvix64.exe MSR policy table patched (4 MSRs)` 及各 MSR 的 `pol=...->0x...801B` 记录；若是 `unsupported build`，说明该 `hvix64.exe` 版本的结构不受支持。
 
 ### 方式二：安装到本机 ESP（可选）
 
@@ -60,13 +60,13 @@
 1. UEFI loader 先加载 `hvix64patch.efi` 驱动，再加载 Windows 的 `bootmgfw.efi`。
 2. 驱动 hook `gBS->LoadImage`；检测到 `bootmgfw.efi` 后，定位其 `ImgArchStartBootApplication` 函数并安装 inline hook。识别只依赖文件路径和函数特征，不再要求固定的 `SizeOfImage`；若同一签名出现多次，则按“保存 rcx/rdx/r8d 到 shadow space”的函数序言选择正确匹配。
 3. `bootmgfw` 启动 `winload.efi` 时，hook 在 `winload!BlLdrLoadImage` 入口安装第二个 inline hook。该函数的参数个数随版本变化（26100.6905 为 9 个，26100.9974 为 17 个），因此 hook 统一按 24 个 64 位参数原样透传，不改动调用方压入的任何栈参数，也兼容以后继续增加参数；第 9 个参数始终是加载结果的输出指针，原函数返回后从它解引用得到 `KLDR_DATA_TABLE_ENTRY`。
-4. `winload` 加载 `hvix64.exe` 后，驱动从 `KLDR_DATA_TABLE_ENTRY` 取得 `DllBase`，在 `.text` 中按特征定位 MSR 策略调用：找到 `mov ecx,0x150`，确认其前邻出现立即数 `0x801b`，且后随的三次调用（`0x1ae` / `0x650` / `0x651`）跳到同一目标函数，然后把该 5 字节 `call` 改成 5 个 `NOP`。整个过程不依赖固定 RVA 或镜像大小。驱动同时把各 hook 结果和最终 patch 的 RVA 写入 ESP 根目录的 `\hvix64patch.log`。
+4. `winload` 加载 `hvix64.exe` 后，驱动从 `KLDR_DATA_TABLE_ENTRY` 取得 `DllBase`，在 `.text` 中定位 `mov ecx,0x150`（前邻出现 `0x801b`，且后随 `0x1ae` / `0x650` / `0x651` 调用同一目标函数 `HvSetMsrPolicy`）并解析出 `HvSetMsrPolicy` 的 RVA；随后从 `HvSetMsrPolicy` 指令流动态提取 `.rdata` 范围表、`.data` 策略表与 CPU 掩码表，二分查找 `0x150` / `0x1ae` / `0x650` / `0x651` 对应表项，直接在内存中将策略改为 `0x801B`（Root 读写全透传）、掩码置入 `0x6`（适用全部 Intel CPU），不再依赖固件 `IA32_OVERCLOCKING_STATUS` (`0x195`) 的 UVP 检测分支（详见 [docs/msr-0x150-analysis.md](docs/msr-0x150-analysis.md)）。驱动同时把各 hook 结果、表 RVA 和修改详情写入 ESP 根目录的 `\hvix64patch.log`。
 5. 补丁发生在镜像加载和签名校验之后，因此不会破坏 `hvix64.exe` 的 PE 签名校验；磁盘文件保持不变。
 
 ## 校验值
 
 ```
-hvix64patch.efi   SHA256: 28effd1da39c2138bd5689baec44593a9d1beda5511ee8702170a634c9456cdc
+hvix64patch.efi   SHA256: 989a3a7b8cdb510a1d38322343b903eadf1e54d64660a113215a3d7a072efa52
 hvix64loader.efi  SHA256: fada995a3a6c7785b622b4462b65d70ce8dfa6f36428c05b1f1d4897f5ce91bc
 ```
 `BOOTx64.EFI` 与 `hvix64loader.efi` 内容相同。构建使用 `/Brepro`，相同源码可复现相同哈希。
@@ -115,7 +115,7 @@ hvix64loader.efi  SHA256: fada995a3a6c7785b622b4462b65d70ce8dfa6f36428c05b1f1d48
 
 ## 限制
 
-- 通过特征扫描定位 MSR `0x150` 策略调用，可跟随同一调用结构的不同增补版本，不再绑定单个 RVA。若微软改变了这段代码结构（MSR 常量或调用组形态改变），驱动会打印 `hvix64 MSR 0x150 policy call not found (unsupported build)` 并跳过，不会误改其它调用。
+- 通过特征扫描定位 MSR `0x150` 策略调用及静态策略表，可跟随同一调用结构的不同增补版本，不再绑定单个 RVA。若微软改变了这段代码结构（MSR 常量、调用组形态或 `HvSetMsrPolicy` 访表指令变化），驱动会打印 `hvix64 MSR 0x150 policy call not found (unsupported build)` 或 `hvix64 MSR policy tables not found (unsupported build)` 并跳过，不会误改其它调用或数据。
 - 22H2 RTM/早期 `hvix64.exe` 的 MSR `0x150` 使用旧的共享分派（`mov ecx,0x150; jmp <公共处理>`），不是 24H2/23H2 的独立 `call` 组；当前驱动会安全跳过。如需 22H2 RTM 支持，需要为旧结构单独实现并在真机验证。
 - 识别 `bootmgfw!ImgArchStartBootApplication` 仍依赖一个字节特征；该特征消失时会打印 `bootmgfw signature not found` 并跳过。
 - Secure Boot 必须关闭；驱动和 loader 未签名。
