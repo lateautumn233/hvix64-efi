@@ -229,6 +229,11 @@ static void FlushDeferredLog(void) {
   }
 }
 
+static BOOLEAN IsValidPtr(UINT64 p) {
+  if (p < 0x1000ULL) return FALSE;
+  return (p < 0x0000800000000000ULL) || (p >= 0xFFFF800000000000ULL);
+}
+
 static UINT64 ReadCr0(void) {
   UINT64 v;
   __asm__ __volatile__("mov %%cr0, %0" : "=r"(v));
@@ -471,6 +476,7 @@ typedef EFI_STATUS (EFIAPI *BL_LDR_LOAD_IMAGE)(HV_LDR_ARG_LIST);
 
 static void* gBlLdrEntry = NULL;
 static UINT8 gBlLdrBackup[sizeof(gHookTemplate)] = {0};
+static void* gPatchedHvixBase = NULL;
 
 typedef struct {
   UINT8  pad0[0x30];
@@ -486,12 +492,16 @@ static BOOLEAN LooksLikeHvix64(void* ImageBase, NT_HEADERS* nt) {
 }
 
 static void PatchHvix64(void* EntryPtr) {
-  if (!EntryPtr) return;
+  if (!IsValidPtr((UINT64)(UINTN)EntryPtr)) return;
   KLDR_ENTRY_MIN* e = (KLDR_ENTRY_MIN*)EntryPtr;
-  if (!e->DllBase) return;
+  if (!IsValidPtr((UINT64)(UINTN)e->DllBase)) return;
   NT_HEADERS* nt = PeHeaders(e->DllBase);
   if (!nt) return;
   if (!LooksLikeHvix64(e->DllBase, nt)) return;
+  if (e->DllBase == gPatchedHvixBase) {
+    DeferredLogHex("[hvix64patch] hvix64.exe already patched at base ", (UINT64)(UINTN)e->DllBase);
+    return;
+  }
   DeferredLogHex("[hvix64patch] hvix64 image base ", (UINT64)(UINTN)e->DllBase);
 
   SECTION_HEADER* text = FindSection(nt, ".text");
@@ -512,6 +522,7 @@ static void PatchHvix64(void* EntryPtr) {
 
   const UINT8 nops[5] = {0x90,0x90,0x90,0x90,0x90};
   WriteWp(call, nops, 5);
+  gPatchedHvixBase = e->DllBase;
   DeferredLogHex("[hvix64patch] hvix64.exe patched at RVA ", rva);
 }
 
@@ -519,7 +530,10 @@ static EFI_STATUS EFIAPI HookedBlLdrLoadImage(HV_LDR_ARG_LIST) {
   UninstallHook(gBlLdrEntry, gBlLdrBackup);
   EFI_STATUS st = ((BL_LDR_LOAD_IMAGE)gBlLdrEntry)(HV_LDR_ARG_FWD);
   InstallHook(gBlLdrEntry, (void*)&HookedBlLdrLoadImage, gBlLdrBackup);
-  if (!EFI_ERROR(st) && a9) PatchHvix64(*(void**)(UINTN)a9);
+  if (((INT32)(UINT32)st >= 0) && IsValidPtr(a9)) {
+    void* entry = *(void**)(UINTN)a9;
+    if (IsValidPtr((UINT64)(UINTN)entry)) PatchHvix64(entry);
+  }
   return st;
 }
 
