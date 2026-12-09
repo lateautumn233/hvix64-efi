@@ -1,0 +1,611 @@
+#include "efi_min.h"
+#include "msr_scan.h"
+
+#define BY_PROTOCOL 2
+#define EFI_OPEN_PROTOCOL_GET_PROTOCOL 0x02
+
+// The MSR 0x150 policy call is located at runtime by pattern (see msr_scan.h);
+// no build-specific RVA or image size is required.
+
+static EFI_SYSTEM_TABLE *gST = NULL;
+static EFI_BOOT_SERVICES *gBS = NULL;
+static EFI_HANDLE gImageHandle = NULL;
+
+static EFI_GUID gEfiLoadedImageProtocolGuid = {0x5b1b31a1,0x9562,0x11d2,{0x8e,0x3f,0x00,0xa0,0xc9,0x69,0x72,0x3b}};
+static EFI_GUID gEfiSimpleFileSystemProtocolGuid = {0x964e5b22,0x6459,0x11d2,{0x8e,0x39,0x00,0xa0,0xc9,0x69,0x72,0x3b}};
+static EFI_GUID gHvPatchProtocolGuid = {0x7a3f6b2c,0x1d4e,0x4a7b,{0x9c,0x11,0x2e,0x88,0x6a,0x44,0x91,0x37}};
+static UINT8 gHvPatchProtocol = 0;
+
+#ifdef HV_TEST
+static EFI_STATUS PatchWinload(void* ImageBase);
+static EFI_GUID gHvTestProtocolGuid = {0x9b2c4d6e,0x8f10,0x4a21,{0xb3,0x77,0x5c,0x02,0xe1,0x9a,0x46,0xd8}};
+typedef struct {
+  UINT64 Magic;
+  EFI_STATUS (*PatchWinload)(void*);
+} HV_TEST_PROTOCOL;
+static HV_TEST_PROTOCOL gHvTestProtocol;
+static EFI_STATUS TestPatchWinload(void* ImageBase) { return PatchWinload(ImageBase); }
+#endif
+
+static EFI_LOAD_IMAGE gOriginalLoadImage = NULL;
+
+// 12-byte inline hook: mov rax, imm64; push rax; ret
+static const UINT8 gHookTemplate[12] = {
+  0x48, 0xB8, 0,0,0,0,0,0,0,0, 0x50, 0xC3
+};
+
+static void* memcpy(void* dst, const void* src, UINTN n) {
+  UINT8* d = (UINT8*)dst; const UINT8* s = (const UINT8*)src;
+  while (n--) *d++ = *s++;
+  return dst;
+}
+static int memcmp(const void* a, const void* b, UINTN n) {
+  const UINT8* x = (const UINT8*)a; const UINT8* y = (const UINT8*)b;
+  while (n--) { if (*x != *y) return (int)*x - (int)*y; x++; y++; }
+  return 0;
+}
+static void* memset(void* dst, int c, UINTN n) {
+  UINT8* d = (UINT8*)dst;
+  while (n--) *d++ = (UINT8)c;
+  return dst;
+}
+static UINTN StrLen(const CHAR16* s) { UINTN n = 0; while (s[n]) n++; return n; }
+static CHAR16 ToLower(CHAR16 c) { return (c >= L'A' && c <= L'Z') ? (CHAR16)(c + 32) : c; }
+static BOOLEAN StrEndsWith(const CHAR16* s, const CHAR16* suffix) {
+  UINTN sl = StrLen(s), xl = StrLen(suffix);
+  if (xl > sl) return FALSE;
+  for (UINTN i = 0; i < xl; i++) if (ToLower(s[sl - xl + i]) != ToLower(suffix[i])) return FALSE;
+  return TRUE;
+}
+
+static void Print(const CHAR16* s) {
+  if (gST && gST->ConOut && s) gST->ConOut->OutputString(gST->ConOut, (CHAR16*)s);
+}
+
+static void PrintHex32(UINT32 v) {
+  CHAR16 buf[11];
+  buf[0] = L'0'; buf[1] = L'x';
+  for (UINTN i = 0; i < 8; i++) {
+    UINT32 nib = (v >> ((7 - i) * 4)) & 0xF;
+    buf[2 + i] = (CHAR16)(nib < 10 ? (L'0' + nib) : (L'A' + nib - 10));
+  }
+  buf[10] = 0;
+  Print(buf);
+}
+
+//
+// Persistent log on the ESP (same volume as \EFI\Boot\hvix64patch.efi).
+// The log is truncated on the first write of each boot, then appended to.
+// Logging must never be able to stop the boot: every failure is ignored.
+//
+#define EFI_FILE_MODE_READ   0x0000000000000001ULL
+#define EFI_FILE_MODE_WRITE  0x0000000000000002ULL
+#define EFI_FILE_MODE_CREATE 0x8000000000000000ULL
+#define EFI_FILE_EOF         0xFFFFFFFFFFFFFFFFULL
+
+static EFI_FILE_PROTOCOL* gLogRoot = NULL;
+static BOOLEAN gLogFirst = TRUE;
+
+static BOOLEAN VolumeHasFile(EFI_FILE_PROTOCOL* Root, CHAR16* Path) {
+  EFI_FILE_PROTOCOL* f = NULL;
+  EFI_STATUS st = Root->Open(Root, &f, Path, EFI_FILE_MODE_READ, 0);
+  if (!EFI_ERROR(st) && f) { f->Close(f); return TRUE; }
+  return FALSE;
+}
+
+static EFI_FILE_PROTOCOL* FindLogRoot(void) {
+  if (gLogRoot) return gLogRoot;
+  EFI_HANDLE* handles = NULL;
+  UINTN count = 0;
+  EFI_STATUS st = gBS->LocateHandleBuffer(BY_PROTOCOL, &gEfiSimpleFileSystemProtocolGuid, NULL, &count, &handles);
+  if (EFI_ERROR(st) || !handles) return NULL;
+
+  // Prefer the Windows ESP: it has both the driver file and \EFI\Microsoft\Boot\BCD.
+  // Fall back to any volume that carries the driver (e.g. a USB stick).
+  for (UINTN pass = 0; pass < 2; pass++) {
+    for (UINTN i = 0; i < count; i++) {
+      EFI_SIMPLE_FILE_SYSTEM_PROTOCOL* fs = NULL;
+      st = gBS->OpenProtocol(handles[i], &gEfiSimpleFileSystemProtocolGuid, (void**)&fs, gImageHandle, NULL, EFI_OPEN_PROTOCOL_GET_PROTOCOL);
+      if (EFI_ERROR(st) || !fs) continue;
+      EFI_FILE_PROTOCOL* root = NULL;
+      st = fs->OpenVolume(fs, &root);
+      if (EFI_ERROR(st) || !root) continue;
+      if (!VolumeHasFile(root, L"\\EFI\\Boot\\hvix64patch.efi") ||
+          (pass == 0 && !VolumeHasFile(root, L"\\EFI\\Microsoft\\Boot\\BCD"))) {
+        root->Close(root);
+        continue;
+      }
+      gBS->FreePool(handles);
+      gLogRoot = root;
+      return root;
+    }
+  }
+  gBS->FreePool(handles);
+  return NULL;
+}
+
+static void LogWrite(const char* buf, UINTN len) {
+  EFI_FILE_PROTOCOL* root = FindLogRoot();
+  if (!root) return;
+  EFI_FILE_PROTOCOL* f = NULL;
+  EFI_STATUS st;
+  if (gLogFirst) {
+    EFI_FILE_PROTOCOL* old = NULL;
+    st = root->Open(root, &old, L"\\hvix64patch.log", EFI_FILE_MODE_READ | EFI_FILE_MODE_WRITE, 0);
+    if (!EFI_ERROR(st) && old) {
+      if (EFI_ERROR(old->Delete(old))) old->Close(old);
+    }
+    st = root->Open(root, &f, L"\\hvix64patch.log",
+                    EFI_FILE_MODE_CREATE | EFI_FILE_MODE_READ | EFI_FILE_MODE_WRITE, 0);
+    if (EFI_ERROR(st) || !f) return;
+    gLogFirst = FALSE;
+  } else {
+    st = root->Open(root, &f, L"\\hvix64patch.log", EFI_FILE_MODE_READ | EFI_FILE_MODE_WRITE, 0);
+    if (EFI_ERROR(st) || !f) return;
+    f->SetPosition(f, EFI_FILE_EOF);
+  }
+  UINTN size = len;
+  f->Write(f, &size, (void*)buf);
+  f->Flush(f);
+  f->Close(f);
+}
+
+static void LogStr(const char* s) {
+  char buf[320];
+  UINTN n = 0;
+  while (s[n] && n < sizeof(buf) - 3) { buf[n] = s[n]; n++; }
+  buf[n++] = '\r'; buf[n++] = '\n';
+  LogWrite(buf, n);
+}
+
+static void LogHex(const char* label, UINT64 v) {
+  char buf[320];
+  UINTN n = 0;
+  while (*label && n < sizeof(buf) - 20) buf[n++] = *label++;
+  buf[n++] = '0'; buf[n++] = 'x';
+  for (INT32 i = 15; i >= 0; i--) {
+    UINTN nib = (UINTN)((v >> (i * 4)) & 0xF);
+    buf[n++] = (char)(nib < 10 ? ('0' + nib) : ('A' + nib - 10));
+  }
+  buf[n++] = '\r'; buf[n++] = '\n';
+  LogWrite(buf, n);
+}
+
+static UINT64 ReadCr0(void) {
+  UINT64 v;
+  __asm__ __volatile__("mov %%cr0, %0" : "=r"(v));
+  return v;
+}
+static void WriteCr0(UINT64 v) {
+  __asm__ __volatile__("mov %0, %%cr0" :: "r"(v) : "memory");
+}
+static void WriteWp(void* dst, const void* src, UINTN size) {
+  UINT64 cr0 = ReadCr0();
+  BOOLEAN wp = (cr0 & 0x10000ULL) != 0;
+  if (wp) WriteCr0(cr0 & ~0x10000ULL);
+  memcpy(dst, src, size);
+  if (wp) WriteCr0(cr0);
+}
+
+//
+// Minimal PE parsing
+//
+typedef struct {
+  UINT16 e_magic;
+  UINT16 e_cblp;
+  UINT16 e_cp;
+  UINT16 e_crlc;
+  UINT16 e_cparhdr;
+  UINT16 e_minalloc;
+  UINT16 e_maxalloc;
+  UINT16 e_ss;
+  UINT16 e_sp;
+  UINT16 e_csum;
+  UINT16 e_ip;
+  UINT16 e_cs;
+  UINT16 e_lfarlc;
+  UINT16 e_ovno;
+  UINT16 e_res[4];
+  UINT16 e_oemid;
+  UINT16 e_oeminfo;
+  UINT16 e_res2[10];
+  UINT32 e_lfanew;
+} DOS_HEADER;
+
+typedef struct {
+  UINT16 Machine;
+  UINT16 NumberOfSections;
+  UINT32 TimeDateStamp;
+  UINT32 PointerToSymbolTable;
+  UINT32 NumberOfSymbols;
+  UINT16 SizeOfOptionalHeader;
+  UINT16 Characteristics;
+} FILE_HEADER;
+
+typedef struct {
+  UINT16 Magic;
+  UINT8  MajorLinkerVersion;
+  UINT8  MinorLinkerVersion;
+  UINT32 SizeOfCode;
+  UINT32 SizeOfInitializedData;
+  UINT32 SizeOfUninitializedData;
+  UINT32 AddressOfEntryPoint;
+  UINT32 BaseOfCode;
+  UINT64 ImageBase;
+  UINT32 SectionAlignment;
+  UINT32 FileAlignment;
+  UINT16 MajorOperatingSystemVersion;
+  UINT16 MinorOperatingSystemVersion;
+  UINT16 MajorImageVersion;
+  UINT16 MinorImageVersion;
+  UINT16 MajorSubsystemVersion;
+  UINT16 MinorSubsystemVersion;
+  UINT32 Win32VersionValue;
+  UINT32 SizeOfImage;
+  UINT32 SizeOfHeaders;
+  UINT32 CheckSum;
+  UINT16 Subsystem;
+  UINT16 DllCharacteristics;
+  UINT64 SizeOfStackReserve;
+  UINT64 SizeOfStackCommit;
+  UINT64 SizeOfHeapReserve;
+  UINT64 SizeOfHeapCommit;
+  UINT32 LoaderFlags;
+  UINT32 NumberOfRvaAndSizes;
+  struct { UINT32 VirtualAddress; UINT32 Size; } DataDirectory[16];
+} OPTIONAL_HEADER64;
+
+typedef struct {
+  UINT32 Signature;
+  FILE_HEADER FileHeader;
+  OPTIONAL_HEADER64 OptionalHeader;
+} NT_HEADERS;
+
+typedef struct {
+  UINT8 Name[8];
+  UINT32 VirtualSize;
+  UINT32 VirtualAddress;
+  UINT32 SizeOfRawData;
+  UINT32 PointerToRawData;
+  UINT32 PointerToRelocations;
+  UINT32 PointerToLinenumbers;
+  UINT16 NumberOfRelocations;
+  UINT16 NumberOfLinenumbers;
+  UINT32 Characteristics;
+} SECTION_HEADER;
+
+typedef struct {
+  UINT32 Characteristics;
+  UINT32 TimeDateStamp;
+  UINT16 MajorVersion;
+  UINT16 MinorVersion;
+  UINT32 Name;
+  UINT32 Base;
+  UINT32 NumberOfFunctions;
+  UINT32 NumberOfNames;
+  UINT32 AddressOfFunctions;
+  UINT32 AddressOfNames;
+  UINT32 AddressOfNameOrdinals;
+} EXPORT_DIRECTORY;
+
+typedef struct {
+  UINT32 BeginAddress;
+  UINT32 EndAddress;
+  UINT32 UnwindInfoAddress;
+} RUNTIME_FUNCTION;
+
+static NT_HEADERS* PeHeaders(void* ImageBase) {
+  DOS_HEADER* dos = (DOS_HEADER*)ImageBase;
+  if (!dos || dos->e_magic != 0x5A4D) return NULL;
+  NT_HEADERS* nt = (NT_HEADERS*)((UINT8*)ImageBase + dos->e_lfanew);
+  if (nt->Signature != 0x00004550) return NULL;
+  if (nt->OptionalHeader.Magic != 0x20B) return NULL;
+  return nt;
+}
+
+static BOOLEAN SectionNameEquals(const UINT8* a, const char* b) {
+  UINTN len = 0;
+  while (b[len]) len++;
+  for (UINTN i = 0; i < 8; i++) {
+    char c = (i < len) ? b[i] : 0;
+    if ((char)a[i] != c) return FALSE;
+  }
+  return TRUE;
+}
+
+static SECTION_HEADER* FindSection(NT_HEADERS* nt, const char* name) {
+  SECTION_HEADER* sec = (SECTION_HEADER*)((UINT8*)&nt->OptionalHeader + nt->FileHeader.SizeOfOptionalHeader);
+  for (UINT16 i = 0; i < nt->FileHeader.NumberOfSections; i++, sec++) {
+    if (SectionNameEquals(sec->Name, name)) return sec;
+  }
+  return NULL;
+}
+
+static void* GetExport(void* ImageBase, const char* Name) {
+  NT_HEADERS* nt = PeHeaders(ImageBase);
+  if (!nt) return NULL;
+  UINT32 expRva = nt->OptionalHeader.DataDirectory[0].VirtualAddress;
+  UINT32 expSize = nt->OptionalHeader.DataDirectory[0].Size;
+  if (!expRva || !expSize) return NULL;
+  EXPORT_DIRECTORY* exp = (EXPORT_DIRECTORY*)((UINT8*)ImageBase + expRva);
+  UINT32* funcs = (UINT32*)((UINT8*)ImageBase + exp->AddressOfFunctions);
+  UINT32* names = (UINT32*)((UINT8*)ImageBase + exp->AddressOfNames);
+  UINT16* ords = (UINT16*)((UINT8*)ImageBase + exp->AddressOfNameOrdinals);
+  for (UINT32 i = 0; i < exp->NumberOfNames; i++) {
+    const char* n = (const char*)((UINT8*)ImageBase + names[i]);
+    UINTN j = 0; while (Name[j] && n[j] == Name[j]) j++;
+    if (Name[j] == 0 && n[j] == 0) {
+      UINT32 rva = funcs[ords[i]];
+      if (rva >= expRva && rva < expRva + expSize) return NULL; // forwarder
+      return (UINT8*)ImageBase + rva;
+    }
+  }
+  return NULL;
+}
+
+static void* FindFunctionStart(void* ImageBase, NT_HEADERS* nt, void* Address) {
+  SECTION_HEADER* pd = FindSection(nt, ".pdata");
+  if (!pd) return NULL;
+  UINT32 targetRva = (UINT32)((UINT8*)Address - (UINT8*)ImageBase);
+  RUNTIME_FUNCTION* rf = (RUNTIME_FUNCTION*)((UINT8*)ImageBase + pd->VirtualAddress);
+  UINT32 count = pd->VirtualSize / sizeof(RUNTIME_FUNCTION);
+  for (UINT32 i = 0; i < count; i++) {
+    if (rf[i].BeginAddress <= targetRva && targetRva < rf[i].EndAddress) {
+      return (UINT8*)ImageBase + rf[i].BeginAddress;
+    }
+  }
+  return NULL;
+}
+
+static void* FindPatternFrom(void* ImageBase, NT_HEADERS* nt, UINTN Start, const UINT8* Pattern, UINTN PatternSize) {
+  UINT8* start = (UINT8*)ImageBase;
+  UINTN size = nt->OptionalHeader.SizeOfImage;
+  for (UINTN i = Start; i + PatternSize <= size; i++) {
+    if (memcmp(start + i, Pattern, PatternSize) == 0) return start + i;
+  }
+  return NULL;
+}
+
+//
+// Inline hook helpers
+//
+static void InstallHook(void* Target, void* Hook, UINT8* Backup) {
+  memcpy(Backup, Target, sizeof(gHookTemplate));
+  UINT8 patch[sizeof(gHookTemplate)];
+  memcpy(patch, gHookTemplate, sizeof(patch));
+  UINT64 addr = (UINT64)Hook;
+  memcpy(patch + 2, &addr, 8);
+  WriteWp(Target, patch, sizeof(patch));
+}
+static void UninstallHook(void* Target, const UINT8* Backup) {
+  WriteWp(Target, Backup, sizeof(gHookTemplate));
+}
+
+//
+// Bootmgfw!ImgArchStartBootApplication hook
+//
+typedef EFI_STATUS (EFIAPI *BL_APP_START)(void* AppEntry, void* ImageBase, UINT32 ImageSize, UINT32 BootOption, void* ReturnArguments);
+
+static void* gBootAppEntry = NULL;
+static UINT8 gBootAppBackup[sizeof(gHookTemplate)] = {0};
+
+static EFI_STATUS EFIAPI HookedBootApp(void* AppEntry, void* ImageBase, UINT32 ImageSize, UINT32 BootOption, void* ReturnArguments);
+
+//
+// Winload!BlLdrLoadImage hook
+//
+// BlLdrLoadImage loads many different images (DLLs, boot drivers, the kernel
+// and hvix64).  Its argument count grew over Windows releases: 10.0.26100.6905
+// used 9 parameters, while 10.0.26100.9974 uses 17.  The hook therefore
+// forwards a generous, fixed argument list so the original function always
+// sees its real stack arguments unchanged.  The 9th argument is the output
+// KLDR_DATA_TABLE_ENTRY pointer for every known build.
+//
+#define HV_LDR_ARG_LIST \
+  UINT64 a1, UINT64 a2, UINT64 a3, UINT64 a4, UINT64 a5, UINT64 a6, UINT64 a7, UINT64 a8, \
+  UINT64 a9, UINT64 a10, UINT64 a11, UINT64 a12, UINT64 a13, UINT64 a14, UINT64 a15, UINT64 a16, \
+  UINT64 a17, UINT64 a18, UINT64 a19, UINT64 a20, UINT64 a21, UINT64 a22, UINT64 a23, UINT64 a24
+#define HV_LDR_ARG_FWD \
+  a1, a2, a3, a4, a5, a6, a7, a8, a9, a10, a11, a12, a13, a14, a15, a16, \
+  a17, a18, a19, a20, a21, a22, a23, a24
+
+typedef EFI_STATUS (EFIAPI *BL_LDR_LOAD_IMAGE)(HV_LDR_ARG_LIST);
+
+static void* gBlLdrEntry = NULL;
+static UINT8 gBlLdrBackup[sizeof(gHookTemplate)] = {0};
+
+typedef struct {
+  UINT8  pad0[0x30];
+  void*  DllBase;
+  void*  EntryPoint;
+  UINT32 SizeOfImage;
+} KLDR_ENTRY_MIN;
+
+static BOOLEAN LooksLikeHvix64(void* ImageBase, NT_HEADERS* nt) {
+  if (GetExport(ImageBase, "HvImageInfo") || GetExport(ImageBase, "VmxBootInfo")) return TRUE;
+  // Fallback: older/hidden-export builds still keep this image layout.
+  return nt->OptionalHeader.SizeOfImage == 0x415000;
+}
+
+static void PatchHvix64(void* EntryPtr) {
+  if (!EntryPtr) return;
+  KLDR_ENTRY_MIN* e = (KLDR_ENTRY_MIN*)EntryPtr;
+  if (!e->DllBase) return;
+  NT_HEADERS* nt = PeHeaders(e->DllBase);
+  if (!nt) return;
+  if (!LooksLikeHvix64(e->DllBase, nt)) return;
+  LogHex("[hvix64patch] hvix64 image base ", (UINT64)e->DllBase);
+
+  SECTION_HEADER* text = FindSection(nt, ".text");
+  if (!text) { LogStr("[hvix64patch] hvix64 .text not found"); return; }
+
+  UINT32 sizeImage = nt->OptionalHeader.SizeOfImage;
+  UINT32 textRva = text->VirtualAddress;
+  UINT32 textSize = text->VirtualSize ? text->VirtualSize : text->SizeOfRawData;
+  if (textRva >= sizeImage) return;
+  if (textSize > sizeImage - textRva) textSize = sizeImage - textRva;
+
+  UINT32 rva = 0;
+  UINT8* call = (UINT8*)HvFindMsr150Call((HV_U8*)e->DllBase, textRva, textSize, sizeImage, &rva);
+  if (!call) {
+    Print(L"[hvix64patch] hvix64 MSR 0x150 policy call not found (unsupported build)\r\n");
+    LogStr("[hvix64patch] hvix64 MSR 0x150 policy call not found (unsupported build)");
+    return;
+  }
+
+  const UINT8 nops[5] = {0x90,0x90,0x90,0x90,0x90};
+  WriteWp(call, nops, 5);
+  Print(L"[hvix64patch] hvix64.exe patched at RVA ");
+  PrintHex32(rva);
+  Print(L"\r\n");
+  LogHex("[hvix64patch] hvix64.exe patched at RVA ", rva);
+}
+
+static EFI_STATUS EFIAPI HookedBlLdrLoadImage(HV_LDR_ARG_LIST) {
+  UninstallHook(gBlLdrEntry, gBlLdrBackup);
+  EFI_STATUS st = ((BL_LDR_LOAD_IMAGE)gBlLdrEntry)(HV_LDR_ARG_FWD);
+  InstallHook(gBlLdrEntry, (void*)&HookedBlLdrLoadImage, gBlLdrBackup);
+  if (!EFI_ERROR(st) && a9) PatchHvix64(*(void**)(UINTN)a9);
+  return st;
+}
+
+static EFI_STATUS PatchWinload(void* ImageBase) {
+  LogHex("[hvix64patch] winload image base ", (UINT64)ImageBase);
+  void* fn = GetExport(ImageBase, "BlLdrLoadImage");
+  if (!fn) {
+    LogStr("[hvix64patch] winload!BlLdrLoadImage not found");
+    return EFI_NOT_FOUND;
+  }
+  gBlLdrEntry = fn;
+  InstallHook(fn, (void*)&HookedBlLdrLoadImage, gBlLdrBackup);
+  Print(L"[hvix64patch] hooked winload!BlLdrLoadImage\r\n");
+  LogStr("[hvix64patch] hooked winload!BlLdrLoadImage");
+  return EFI_SUCCESS;
+}
+
+static EFI_STATUS EFIAPI HookedBootApp(void* AppEntry, void* ImageBase, UINT32 ImageSize, UINT32 BootOption, void* ReturnArguments) {
+  LogStr("[hvix64patch] bootmgfw start hook entered");
+  UninstallHook(gBootAppEntry, gBootAppBackup);
+  PatchWinload(ImageBase);
+  EFI_STATUS st = ((BL_APP_START)gBootAppEntry)(AppEntry, ImageBase, ImageSize, BootOption, ReturnArguments);
+  InstallHook(gBootAppEntry, (void*)&HookedBootApp, gBootAppBackup);
+  return st;
+}
+
+//
+// Patch bootmgfw.efi after it is loaded
+//
+// The MSR-policy signature can occur more than once in newer bootmgfw builds.
+// ImgArchStartBootApplication is the function that saves its (rcx, rdx, r8d)
+// arguments into the shadow space, so prefer a match whose containing function
+// has that prologue and fall back to the first match otherwise.
+static BOOLEAN LooksLikeBootAppStart(void* Fn) {
+  const UINT8* p = (const UINT8*)Fn;
+  BOOLEAN saveRdx = FALSE, saveR8 = FALSE;
+  for (UINTN i = 0; i + 4 <= 0x20; i++) {
+    if (p[i] == 0x48 && p[i+1] == 0x89 && p[i+2] == 0x50 && p[i+3] == 0x10) saveRdx = TRUE;
+    if (p[i] == 0x44 && p[i+1] == 0x89 && p[i+2] == 0x40 && p[i+3] == 0x18) saveR8 = TRUE;
+  }
+  return saveRdx && saveR8;
+}
+
+static BOOLEAN PatchBootmgfw(void* ImageBase, UINTN ImageSize) {
+  LogHex("[hvix64patch] bootmgfw image base ", (UINT64)ImageBase);
+  NT_HEADERS* nt = PeHeaders(ImageBase);
+  if (!nt) return FALSE;
+  static const UINT8 sig[] = {0x41, 0xB8, 0x09, 0x00, 0x00, 0xD0};
+  UINT32 size = nt->OptionalHeader.SizeOfImage;
+  void* firstStart = NULL;
+  void* chosen = NULL;
+  UINT32 off = 0;
+  while (off + sizeof(sig) <= size) {
+    void* found = FindPatternFrom(ImageBase, nt, off, sig, sizeof(sig));
+    if (!found) break;
+    UINTN foundRva = (UINTN)((UINT8*)found - (UINT8*)ImageBase);
+    void* start = FindFunctionStart(ImageBase, nt, found);
+    if (start) {
+      if (!firstStart) firstStart = start;
+      if (LooksLikeBootAppStart(start)) { chosen = start; break; }
+    }
+    off = (UINT32)foundRva + 1;
+  }
+  if (!chosen) chosen = firstStart;
+  if (!chosen) {
+    Print(L"[hvix64patch] bootmgfw signature not found\r\n");
+    LogStr("[hvix64patch] bootmgfw signature not found");
+    return FALSE;
+  }
+  gBootAppEntry = chosen;
+  InstallHook(chosen, (void*)&HookedBootApp, gBootAppBackup);
+  Print(L"[hvix64patch] hooked bootmgfw!ImgArchStartBootApplication\r\n");
+  LogHex("[hvix64patch] hooked bootmgfw entry ", (UINT64)chosen);
+  (void)ImageSize;
+  return TRUE;
+}
+
+static BOOLEAN DevicePathFileName(EFI_DEVICE_PATH_PROTOCOL* Dp, CHAR16* Out, UINTN OutChars) {
+  if (!Dp) return FALSE;
+  UINT8* p = (UINT8*)Dp;
+  while (1) {
+    EFI_DEVICE_PATH_PROTOCOL* node = (EFI_DEVICE_PATH_PROTOCOL*)p;
+    UINTN len = node->Length[0] | ((UINTN)node->Length[1] << 8);
+    if (len < 4) return FALSE;
+    if (node->Type == 0x04 && node->SubType == 0x04) {
+      CHAR16* name = (CHAR16*)(p + 4);
+      UINTN i = 0;
+      while (name[i] && i + 1 < OutChars) { Out[i] = name[i]; i++; }
+      Out[i] = 0;
+      return TRUE;
+    }
+    if (node->Type == 0x7F && node->SubType == 0xFF) break;
+    p += len;
+  }
+  return FALSE;
+}
+
+static EFI_STATUS EFIAPI HookedLoadImage(BOOLEAN BootPolicy, EFI_HANDLE ParentImageHandle, void* DevicePath, void* SourceBuffer, UINTN SourceSize, EFI_HANDLE* ImageHandle) {
+  EFI_STATUS LoadStatus = gOriginalLoadImage(BootPolicy, ParentImageHandle, DevicePath, SourceBuffer, SourceSize, ImageHandle);
+  if (!EFI_ERROR(LoadStatus) && ImageHandle && *ImageHandle) {
+    EFI_LOADED_IMAGE_PROTOCOL* li = NULL;
+    EFI_STATUS InfoStatus = gBS->OpenProtocol(*ImageHandle, &gEfiLoadedImageProtocolGuid, (void**)&li, gImageHandle, NULL, EFI_OPEN_PROTOCOL_GET_PROTOCOL);
+    if (!EFI_ERROR(InfoStatus) && li) {
+      CHAR16 name[256];
+      BOOLEAN haveName = DevicePathFileName(li->FilePath, name, 256);
+      BOOLEAN isBootmgfwName = haveName && StrEndsWith(name, L"bootmgfw.efi");
+      /* An unnamed (source-buffer) image reached through our loader is
+         bootmgfw; do not misidentify winload, which also carries the
+         ImgArchStartBootApplication signature. */
+      BOOLEAN probeUnnamed = !haveName && !GetExport(li->ImageBase, "BlLdrLoadImage");
+      if (isBootmgfwName || probeUnnamed) {
+        PatchBootmgfw(li->ImageBase, (UINTN)li->ImageSize);
+      }
+    }
+  }
+  return LoadStatus;
+}
+
+EFI_STATUS EFIAPI DriverEntry(EFI_HANDLE ImageHandle, EFI_SYSTEM_TABLE* SystemTable) {
+  gST = SystemTable;
+  gBS = SystemTable->BootServices;
+  gImageHandle = ImageHandle;
+
+  void* Existing = NULL;
+  if (!EFI_ERROR(gBS->LocateProtocol(&gHvPatchProtocolGuid, NULL, &Existing))) {
+    Print(L"[hvix64patch] already loaded\r\n");
+    return EFI_ALREADY_STARTED;
+  }
+  gBS->InstallMultipleProtocolInterfaces(&ImageHandle, &gHvPatchProtocolGuid, &gHvPatchProtocol, NULL);
+#ifdef HV_TEST
+  gHvTestProtocol.Magic = 0x4856544553543031ULL;
+  gHvTestProtocol.PatchWinload = TestPatchWinload;
+  gBS->InstallMultipleProtocolInterfaces(&ImageHandle, &gHvTestProtocolGuid, &gHvTestProtocol, NULL);
+#endif
+
+  gOriginalLoadImage = gBS->LoadImage;
+  EFI_LOAD_IMAGE hook = HookedLoadImage;
+  WriteWp((void*)&gBS->LoadImage, &hook, sizeof(hook));
+
+  Print(L"[hvix64patch] driver active (runtime hvix64 patcher)\r\n");
+  LogStr("[hvix64patch] driver active (runtime hvix64 patcher)");
+  return EFI_SUCCESS;
+}
