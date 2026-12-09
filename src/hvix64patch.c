@@ -28,6 +28,8 @@ static EFI_STATUS TestPatchWinload(void* ImageBase) { return PatchWinload(ImageB
 #endif
 
 static EFI_LOAD_IMAGE gOriginalLoadImage = NULL;
+typedef EFI_STATUS (EFIAPI *EFI_EXIT_BOOT_SERVICES)(EFI_HANDLE ImageHandle, UINTN MapKey);
+static EFI_EXIT_BOOT_SERVICES gOriginalExitBootServices = NULL;
 
 // 12-byte inline hook: mov rax, imm64; push rax; ret
 static const UINT8 gHookTemplate[12] = {
@@ -60,17 +62,6 @@ static BOOLEAN StrEndsWith(const CHAR16* s, const CHAR16* suffix) {
 
 static void Print(const CHAR16* s) {
   if (gST && gST->ConOut && s) gST->ConOut->OutputString(gST->ConOut, (CHAR16*)s);
-}
-
-static void PrintHex32(UINT32 v) {
-  CHAR16 buf[11];
-  buf[0] = L'0'; buf[1] = L'x';
-  for (UINTN i = 0; i < 8; i++) {
-    UINT32 nib = (v >> ((7 - i) * 4)) & 0xF;
-    buf[2 + i] = (CHAR16)(nib < 10 ? (L'0' + nib) : (L'A' + nib - 10));
-  }
-  buf[10] = 0;
-  Print(buf);
 }
 
 //
@@ -169,6 +160,73 @@ static void LogHex(const char* label, UINT64 v) {
   }
   buf[n++] = '\r'; buf[n++] = '\n';
   LogWrite(buf, n);
+}
+
+//
+// Deferred log buffer for callbacks invoked inside winload.efi Application
+// Context (custom CR3/GDT), where calling UEFI Boot Services (gBS/gST/Fat.efi)
+// causes a page fault. Buffered entries are mirrored to COM1 if present and
+// flushed to \hvix64patch.log in ExitBootServices (back in Firmware Context).
+//
+static char gDeferredLog[16384];
+static UINTN gDeferredLogLen = 0;
+static BOOLEAN gDeferredFlushed = FALSE;
+
+static UINT8 InByte(UINT16 port) {
+  UINT8 v;
+  __asm__ __volatile__("inb %1, %0" : "=a"(v) : "Nd"(port));
+  return v;
+}
+static void OutByte(UINT16 port, UINT8 v) {
+  __asm__ __volatile__("outb %0, %1" :: "a"(v), "Nd"(port));
+}
+static void SerialWriteBuf(const char* buf, UINTN len) {
+  if (InByte(0x3FD) == 0xFF) return;
+  for (UINTN i = 0; i < len; i++) {
+    for (UINTN spin = 0; spin < 10000; spin++) {
+      if (InByte(0x3FD) & 0x20) break;
+    }
+    OutByte(0x3F8, (UINT8)buf[i]);
+  }
+}
+
+static void DeferredWrite(const char* buf, UINTN len) {
+  SerialWriteBuf(buf, len);
+  if (gDeferredLogLen < sizeof(gDeferredLog)) {
+    UINTN avail = sizeof(gDeferredLog) - gDeferredLogLen;
+    UINTN copy = len < avail ? len : avail;
+    memcpy(gDeferredLog + gDeferredLogLen, buf, copy);
+    gDeferredLogLen += copy;
+  }
+}
+
+static void DeferredLogStr(const char* s) {
+  char buf[320];
+  UINTN n = 0;
+  while (s[n] && n < sizeof(buf) - 2) { buf[n] = s[n]; n++; }
+  buf[n++] = '\r'; buf[n++] = '\n';
+  DeferredWrite(buf, n);
+}
+
+static void DeferredLogHex(const char* label, UINT64 v) {
+  char buf[320];
+  UINTN n = 0;
+  while (*label && n < sizeof(buf) - 20) buf[n++] = *label++;
+  buf[n++] = '0'; buf[n++] = 'x';
+  for (INT32 i = 15; i >= 0; i--) {
+    UINTN nib = (UINTN)((v >> (i * 4)) & 0xF);
+    buf[n++] = (char)(nib < 10 ? ('0' + nib) : ('A' + nib - 10));
+  }
+  buf[n++] = '\r'; buf[n++] = '\n';
+  DeferredWrite(buf, n);
+}
+
+static void FlushDeferredLog(void) {
+  if (gDeferredFlushed) return;
+  gDeferredFlushed = TRUE;
+  if (gDeferredLogLen > 0) {
+    LogWrite(gDeferredLog, gDeferredLogLen);
+  }
 }
 
 static UINT64 ReadCr0(void) {
@@ -434,10 +492,10 @@ static void PatchHvix64(void* EntryPtr) {
   NT_HEADERS* nt = PeHeaders(e->DllBase);
   if (!nt) return;
   if (!LooksLikeHvix64(e->DllBase, nt)) return;
-  LogHex("[hvix64patch] hvix64 image base ", (UINT64)e->DllBase);
+  DeferredLogHex("[hvix64patch] hvix64 image base ", (UINT64)(UINTN)e->DllBase);
 
   SECTION_HEADER* text = FindSection(nt, ".text");
-  if (!text) { LogStr("[hvix64patch] hvix64 .text not found"); return; }
+  if (!text) { DeferredLogStr("[hvix64patch] hvix64 .text not found"); return; }
 
   UINT32 sizeImage = nt->OptionalHeader.SizeOfImage;
   UINT32 textRva = text->VirtualAddress;
@@ -448,17 +506,13 @@ static void PatchHvix64(void* EntryPtr) {
   UINT32 rva = 0;
   UINT8* call = (UINT8*)HvFindMsr150Call((HV_U8*)e->DllBase, textRva, textSize, sizeImage, &rva);
   if (!call) {
-    Print(L"[hvix64patch] hvix64 MSR 0x150 policy call not found (unsupported build)\r\n");
-    LogStr("[hvix64patch] hvix64 MSR 0x150 policy call not found (unsupported build)");
+    DeferredLogStr("[hvix64patch] hvix64 MSR 0x150 policy call not found (unsupported build)");
     return;
   }
 
   const UINT8 nops[5] = {0x90,0x90,0x90,0x90,0x90};
   WriteWp(call, nops, 5);
-  Print(L"[hvix64patch] hvix64.exe patched at RVA ");
-  PrintHex32(rva);
-  Print(L"\r\n");
-  LogHex("[hvix64patch] hvix64.exe patched at RVA ", rva);
+  DeferredLogHex("[hvix64patch] hvix64.exe patched at RVA ", rva);
 }
 
 static EFI_STATUS EFIAPI HookedBlLdrLoadImage(HV_LDR_ARG_LIST) {
@@ -584,6 +638,16 @@ static EFI_STATUS EFIAPI HookedLoadImage(BOOLEAN BootPolicy, EFI_HANDLE ParentIm
   return LoadStatus;
 }
 
+static EFI_STATUS EFIAPI HookedExitBootServices(EFI_HANDLE ImageHandle, UINTN MapKey) {
+  if (!gDeferredFlushed) {
+    DeferredLogStr("[hvix64patch] ExitBootServices flushing log");
+    FlushDeferredLog();
+  }
+  EFI_EXIT_BOOT_SERVICES orig = gOriginalExitBootServices;
+  WriteWp((void*)&gBS->ExitBootServices, &orig, sizeof(orig));
+  return orig(ImageHandle, MapKey);
+}
+
 EFI_STATUS EFIAPI DriverEntry(EFI_HANDLE ImageHandle, EFI_SYSTEM_TABLE* SystemTable) {
   gST = SystemTable;
   gBS = SystemTable->BootServices;
@@ -604,6 +668,10 @@ EFI_STATUS EFIAPI DriverEntry(EFI_HANDLE ImageHandle, EFI_SYSTEM_TABLE* SystemTa
   gOriginalLoadImage = gBS->LoadImage;
   EFI_LOAD_IMAGE hook = HookedLoadImage;
   WriteWp((void*)&gBS->LoadImage, &hook, sizeof(hook));
+
+  gOriginalExitBootServices = (EFI_EXIT_BOOT_SERVICES)gBS->ExitBootServices;
+  EFI_EXIT_BOOT_SERVICES ebsHook = HookedExitBootServices;
+  WriteWp((void*)&gBS->ExitBootServices, &ebsHook, sizeof(ebsHook));
 
   Print(L"[hvix64patch] driver active (runtime hvix64 patcher)\r\n");
   LogStr("[hvix64patch] driver active (runtime hvix64 patcher)");
