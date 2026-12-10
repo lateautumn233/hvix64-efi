@@ -70,8 +70,10 @@ static void Print(const CHAR16* s) {
 #define EFI_FILE_MODE_CREATE 0x8000000000000000ULL
 #define EFI_FILE_EOF         0xFFFFFFFFFFFFFFFFULL
 
-static EFI_FILE_PROTOCOL* gLogRoot = NULL;
+static EFI_HANDLE gLogVolumeHandle = NULL;
+static BOOLEAN gLogVolumeSearched = FALSE;
 static BOOLEAN gLogFirst = TRUE;
+static UINT64 gDriverBase = 0;
 
 static BOOLEAN VolumeHasFile(EFI_FILE_PROTOCOL* Root, CHAR16* Path) {
   EFI_FILE_PROTOCOL* f = NULL;
@@ -80,8 +82,9 @@ static BOOLEAN VolumeHasFile(EFI_FILE_PROTOCOL* Root, CHAR16* Path) {
   return FALSE;
 }
 
-static EFI_FILE_PROTOCOL* FindLogRoot(void) {
-  if (gLogRoot) return gLogRoot;
+static EFI_HANDLE FindLogVolume(void) {
+  if (gLogVolumeSearched) return gLogVolumeHandle;
+  gLogVolumeSearched = TRUE;
   EFI_HANDLE* handles = NULL;
   UINTN count = 0;
   EFI_STATUS st = gBS->LocateHandleBuffer(BY_PROTOCOL, &gEfiSimpleFileSystemProtocolGuid, NULL, &count, &handles);
@@ -97,14 +100,14 @@ static EFI_FILE_PROTOCOL* FindLogRoot(void) {
       EFI_FILE_PROTOCOL* root = NULL;
       st = fs->OpenVolume(fs, &root);
       if (EFI_ERROR(st) || !root) continue;
-      if (!VolumeHasFile(root, L"\\EFI\\Boot\\hvix64patch.efi") ||
-          (pass == 0 && !VolumeHasFile(root, L"\\EFI\\Microsoft\\Boot\\BCD"))) {
-        root->Close(root);
-        continue;
+      BOOLEAN match = VolumeHasFile(root, L"\\EFI\\Boot\\hvix64patch.efi") &&
+                      (pass != 0 || VolumeHasFile(root, L"\\EFI\\Microsoft\\Boot\\BCD"));
+      root->Close(root);
+      if (match) {
+        gLogVolumeHandle = handles[i];
+        gBS->FreePool(handles);
+        return gLogVolumeHandle;
       }
-      gBS->FreePool(handles);
-      gLogRoot = root;
-      return root;
     }
   }
   gBS->FreePool(handles);
@@ -112,10 +115,16 @@ static EFI_FILE_PROTOCOL* FindLogRoot(void) {
 }
 
 static void LogWrite(const char* buf, UINTN len) {
-  EFI_FILE_PROTOCOL* root = FindLogRoot();
-  if (!root) return;
+  EFI_HANDLE vol = FindLogVolume();
+  if (!vol) return;
+  EFI_SIMPLE_FILE_SYSTEM_PROTOCOL* fs = NULL;
+  EFI_STATUS st = gBS->OpenProtocol(vol, &gEfiSimpleFileSystemProtocolGuid, (void**)&fs, gImageHandle, NULL, EFI_OPEN_PROTOCOL_GET_PROTOCOL);
+  if (EFI_ERROR(st) || !fs) return;
+  EFI_FILE_PROTOCOL* root = NULL;
+  st = fs->OpenVolume(fs, &root);
+  if (EFI_ERROR(st) || !root) return;
+
   EFI_FILE_PROTOCOL* f = NULL;
-  EFI_STATUS st;
   if (gLogFirst) {
     EFI_FILE_PROTOCOL* old = NULL;
     st = root->Open(root, &old, L"\\hvix64patch.log", EFI_FILE_MODE_READ | EFI_FILE_MODE_WRITE, 0);
@@ -124,17 +133,18 @@ static void LogWrite(const char* buf, UINTN len) {
     }
     st = root->Open(root, &f, L"\\hvix64patch.log",
                     EFI_FILE_MODE_CREATE | EFI_FILE_MODE_READ | EFI_FILE_MODE_WRITE, 0);
-    if (EFI_ERROR(st) || !f) return;
+    if (EFI_ERROR(st) || !f) { root->Close(root); return; }
     gLogFirst = FALSE;
   } else {
     st = root->Open(root, &f, L"\\hvix64patch.log", EFI_FILE_MODE_READ | EFI_FILE_MODE_WRITE, 0);
-    if (EFI_ERROR(st) || !f) return;
+    if (EFI_ERROR(st) || !f) { root->Close(root); return; }
     f->SetPosition(f, EFI_FILE_EOF);
   }
   UINTN size = len;
   f->Write(f, &size, (void*)buf);
   f->Flush(f);
   f->Close(f);
+  root->Close(root);
 }
 
 static void LogStr(const char* s) {
@@ -176,12 +186,14 @@ static UINTN AppendLogHex(char* buf, UINTN n, UINTN capacity, UINT64 value) {
 //
 // Deferred log buffer for callbacks invoked inside winload.efi Application
 // Context (custom CR3/GDT), where calling UEFI Boot Services (gBS/gST/Fat.efi)
-// causes a page fault. Buffered entries are mirrored to COM1 if present and
-// flushed to \hvix64patch.log in ExitBootServices (back in Firmware Context).
+// causes a page fault. Buffered entries are mirrored to COM1 only when a real
+// 16550A UART was probed at DriverEntry, and flushed to \hvix64patch.log in
+// ExitBootServices (back in Firmware Context).
 //
 static char gDeferredLog[32768];
 static UINTN gDeferredLogLen = 0;
 static BOOLEAN gDeferredFlushed = FALSE;
+static BOOLEAN gSerialPresent = FALSE;
 
 static UINT8 InByte(UINT16 port) {
   UINT8 v;
@@ -191,12 +203,30 @@ static UINT8 InByte(UINT16 port) {
 static void OutByte(UINT16 port, UINT8 v) {
   __asm__ __volatile__("outb %0, %1" :: "a"(v), "Nd"(port));
 }
+static BOOLEAN ProbeSerial(void) {
+  UINT8 lsr = InByte(0x3FD);
+  if (lsr == 0xFF || lsr == 0x00) return FALSE;
+  UINT8 orig = InByte(0x3FF);
+  OutByte(0x3FF, 0x5A);
+  if (InByte(0x3FF) != 0x5A) { OutByte(0x3FF, orig); return FALSE; }
+  OutByte(0x3FF, 0xA5);
+  if (InByte(0x3FF) != 0xA5) { OutByte(0x3FF, orig); return FALSE; }
+  OutByte(0x3FF, orig);
+  for (UINTN spin = 0; spin < 200; spin++) {
+    if (InByte(0x3FD) & 0x20) return TRUE;
+  }
+  return FALSE;
+}
 static void SerialWriteBuf(const char* buf, UINTN len) {
-  if (InByte(0x3FD) == 0xFF) return;
+  if (!gSerialPresent) return;
   for (UINTN i = 0; i < len; i++) {
-    for (UINTN spin = 0; spin < 10000; spin++) {
-      if (InByte(0x3FD) & 0x20) break;
+    BOOLEAN ready = FALSE;
+    for (UINTN spin = 0; spin < 2000; spin++) {
+      UINT8 lsr = InByte(0x3FD);
+      if (lsr == 0xFF) { gSerialPresent = FALSE; return; }
+      if (lsr & 0x20) { ready = TRUE; break; }
     }
+    if (!ready) { gSerialPresent = FALSE; return; }
     OutByte(0x3F8, (UINT8)buf[i]);
   }
 }
@@ -752,24 +782,58 @@ static EFI_STATUS EFIAPI HookedBlLdrLoadImage(HV_LDR_ARG_LIST) {
   return st;
 }
 
-static EFI_STATUS PatchWinload(void* ImageBase) {
-  LogHex("[hvix64patch] winload image base ", (UINT64)ImageBase);
-  void* fn = GetExport(ImageBase, 0, "BlLdrLoadImage");
-  if (!fn) {
-    LogStr("[hvix64patch] winload!BlLdrLoadImage not found");
-    return EFI_NOT_FOUND;
+static EFI_STATUS PatchWinloadEx(void* ImageBase, UINT32 ImageSize, BOOLEAN logBootApp) {
+  void* fn = GetExport(ImageBase, ImageSize, "BlLdrLoadImage");
+  if (fn) {
+    gBlLdrEntry = fn;
+    InstallHook(fn, (void*)&HookedBlLdrLoadImage, gBlLdrBackup);
+    Print(L"[hvix64patch] hooked winload!BlLdrLoadImage\r\n");
   }
-  gBlLdrEntry = fn;
-  InstallHook(fn, (void*)&HookedBlLdrLoadImage, gBlLdrBackup);
-  Print(L"[hvix64patch] hooked winload!BlLdrLoadImage\r\n");
-  LogStr("[hvix64patch] hooked winload!BlLdrLoadImage");
-  return EFI_SUCCESS;
+
+  char buf[512];
+  UINTN n = 0;
+  if (logBootApp) {
+    n = AppendLogText(buf, n, sizeof(buf) - 2, "[hvix64patch] bootmgfw start hook entered\r\n");
+  }
+  n = AppendLogText(buf, n, sizeof(buf) - 2, "[hvix64patch] diag driver=");
+  n = AppendLogHex(buf, n, sizeof(buf) - 2, gDriverBase);
+  n = AppendLogText(buf, n, sizeof(buf) - 2, " cr0=");
+  n = AppendLogHex(buf, n, sizeof(buf) - 2, ReadCr0());
+  n = AppendLogText(buf, n, sizeof(buf) - 2, " cr4=");
+  n = AppendLogHex(buf, n, sizeof(buf) - 2, ReadCr4());
+  n = AppendLogText(buf, n, sizeof(buf) - 2, " serial=");
+  if (n < sizeof(buf) - 2) buf[n++] = gSerialPresent ? '1' : '0';
+  n = AppendLogText(buf, n, sizeof(buf) - 2, "\r\n[hvix64patch] winload image base ");
+  n = AppendLogHex(buf, n, sizeof(buf) - 2, (UINT64)(UINTN)ImageBase);
+  if (fn) {
+    n = AppendLogText(buf, n, sizeof(buf) - 2, "\r\n[hvix64patch] hooked winload!BlLdrLoadImage ");
+    n = AppendLogHex(buf, n, sizeof(buf) - 2, (UINT64)(UINTN)fn);
+  } else {
+    n = AppendLogText(buf, n, sizeof(buf) - 2, "\r\n[hvix64patch] winload!BlLdrLoadImage not found");
+  }
+  if (n + 2 <= sizeof(buf)) {
+    buf[n++] = '\r'; buf[n++] = '\n';
+  }
+  LogWrite(buf, n);
+
+  return fn ? EFI_SUCCESS : EFI_NOT_FOUND;
 }
 
+#ifdef HV_TEST
+static EFI_STATUS PatchWinload(void* ImageBase) {
+  return PatchWinloadEx(ImageBase, 0, FALSE);
+}
+#endif
+
 static EFI_STATUS EFIAPI HookedBootApp(void* AppEntry, void* ImageBase, UINT32 ImageSize, UINT32 BootOption, void* ReturnArguments) {
-  LogStr("[hvix64patch] bootmgfw start hook entered");
   UninstallHook(gBootAppEntry, gBootAppBackup);
-  PatchWinload(ImageBase);
+  gPatchedHvixBase = NULL;
+  gBlLdrCallCount = 0;
+  gBlLdrLoggedCallCount = 0;
+  gBlLdrTraceLimitLogged = FALSE;
+  gDeferredLogLen = 0;
+  gDeferredFlushed = FALSE;
+  PatchWinloadEx(ImageBase, ImageSize, TRUE);
   EFI_STATUS st = ((BL_APP_START)gBootAppEntry)(AppEntry, ImageBase, ImageSize, BootOption, ReturnArguments);
   InstallHook(gBootAppEntry, (void*)&HookedBootApp, gBootAppBackup);
   return st;
@@ -887,6 +951,12 @@ EFI_STATUS EFIAPI DriverEntry(EFI_HANDLE ImageHandle, EFI_SYSTEM_TABLE* SystemTa
     Print(L"[hvix64patch] already loaded\r\n");
     return EFI_ALREADY_STARTED;
   }
+  EFI_LOADED_IMAGE_PROTOCOL* selfLi = NULL;
+  if (!EFI_ERROR(gBS->OpenProtocol(ImageHandle, &gEfiLoadedImageProtocolGuid, (void**)&selfLi, ImageHandle, NULL, EFI_OPEN_PROTOCOL_GET_PROTOCOL)) && selfLi) {
+    gDriverBase = (UINT64)(UINTN)selfLi->ImageBase;
+  }
+  gSerialPresent = ProbeSerial();
+
   gBS->InstallMultipleProtocolInterfaces(&ImageHandle, &gHvPatchProtocolGuid, &gHvPatchProtocol, NULL);
 #ifdef HV_TEST
   gHvTestProtocol.Magic = 0x4856544553543031ULL;
