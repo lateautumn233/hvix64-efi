@@ -3,7 +3,7 @@ set -euo pipefail
 cd "$(dirname "$0")"
 CC=${CC:-clang}
 LD=${LD:-lld-link}
-CFLAGS="-target x86_64-pc-win32-coff -ffreestanding -fno-builtin -fno-stack-protector -mno-red-zone -Os"
+CFLAGS="-target x86_64-pc-win32-coff -ffreestanding -fno-builtin -fno-stack-protector -mno-red-zone -mno-mmx -mno-sse -mno-sse2 -mno-avx -mgeneral-regs-only -Os"
 mkdir -p out
 
 echo "[1/2] hvix64patch.efi"
