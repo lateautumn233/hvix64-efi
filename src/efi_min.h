@@ -112,7 +112,13 @@ typedef struct {
   void* ResetSystem;
 } EFI_RUNTIME_SERVICES;
 
-typedef EFI_STATUS (*EFI_ALLOCATE_POOL)(UINTN PoolType, UINTN Size, void** Buffer);
+typedef EFI_STATUS (EFIAPI *EFI_GET_MEMORY_MAP)(
+  UINTN* MemoryMapSize,
+  void* MemoryMap,
+  UINTN* MapKey,
+  UINTN* DescriptorSize,
+  UINT32* DescriptorVersion);
+typedef EFI_STATUS (EFIAPI *EFI_ALLOCATE_POOL)(UINTN PoolType, UINTN Size, void** Buffer);
 typedef EFI_STATUS (*EFI_FREE_POOL)(void* Buffer);
 typedef EFI_STATUS (*EFI_LOAD_IMAGE)(BOOLEAN BootPolicy, EFI_HANDLE ParentImageHandle, void* DevicePath, void* SourceBuffer, UINTN SourceSize, EFI_HANDLE* ImageHandle);
 typedef EFI_STATUS (*EFI_START_IMAGE)(EFI_HANDLE ImageHandle, UINTN* ExitDataSize, CHAR16** ExitData);
@@ -123,6 +129,10 @@ typedef EFI_STATUS (*EFI_OPEN_PROTOCOL)(EFI_HANDLE Handle, EFI_GUID* Protocol, v
 typedef EFI_STATUS (*EFI_CLOSE_PROTOCOL)(EFI_HANDLE Handle, EFI_GUID* Protocol, EFI_HANDLE AgentHandle, EFI_HANDLE ControllerHandle);
 typedef EFI_STATUS (*EFI_INSTALL_MULTIPLE_PROTOCOL_INTERFACES)(EFI_HANDLE* Handle, ...);
 typedef EFI_STATUS (*EFI_UNINSTALL_MULTIPLE_PROTOCOL_INTERFACES)(EFI_HANDLE Handle, ...);
+typedef EFI_STATUS (EFIAPI *EFI_CALCULATE_CRC32)(
+  void* Data,
+  UINTN DataSize,
+  UINT32* Crc32);
 
 typedef struct {
   EFI_TABLE_HEADER Hdr;
@@ -130,7 +140,7 @@ typedef struct {
   void* RestoreTPL;
   void* AllocatePages;
   void* FreePages;
-  void* GetMemoryMap;
+  EFI_GET_MEMORY_MAP GetMemoryMap;
   EFI_ALLOCATE_POOL AllocatePool;
   EFI_FREE_POOL FreePool;
   void* CreateEvent;
@@ -166,7 +176,7 @@ typedef struct {
   EFI_LOCATE_PROTOCOL LocateProtocol;
   EFI_INSTALL_MULTIPLE_PROTOCOL_INTERFACES InstallMultipleProtocolInterfaces;
   EFI_UNINSTALL_MULTIPLE_PROTOCOL_INTERFACES UninstallMultipleProtocolInterfaces;
-  void* CalculateCrc32;
+  EFI_CALCULATE_CRC32 CalculateCrc32;
 } EFI_BOOT_SERVICES;
 
 typedef struct {

@@ -29,8 +29,12 @@ static EFI_STATUS TestPatchWinload(void* ImageBase) { return PatchWinload(ImageB
 #endif
 
 static EFI_LOAD_IMAGE gOriginalLoadImage = NULL;
+static EFI_GET_MEMORY_MAP gOriginalGetMemoryMap = NULL;
 typedef EFI_STATUS (EFIAPI *EFI_EXIT_BOOT_SERVICES)(EFI_HANDLE ImageHandle, UINTN MapKey);
 static EFI_EXIT_BOOT_SERVICES gOriginalExitBootServices = NULL;
+static BOOLEAN gLoadImageHooked = FALSE;
+static BOOLEAN gGetMemoryMapHooked = FALSE;
+static BOOLEAN gExitBootServicesHooked = FALSE;
 
 // 12-byte inline hook: mov rax, imm64; jmp rax
 static const UINT8 gHookTemplate[12] = {
@@ -188,7 +192,7 @@ static UINTN AppendLogHex(char* buf, UINTN n, UINTN capacity, UINT64 value) {
 // Context (custom CR3/GDT), where calling UEFI Boot Services (gBS/gST/Fat.efi)
 // causes a page fault. Buffered entries are mirrored to COM1 only when a real
 // 16550A UART was probed at DriverEntry, and flushed to \hvix64patch.log in
-// ExitBootServices (back in Firmware Context).
+// GetMemoryMap (Firmware Context, before MapKey generation).
 //
 static char gDeferredLog[4096];
 static UINTN gDeferredLogLen = 0;
@@ -350,6 +354,16 @@ static void WriteWp(void* dst, const void* src, UINTN size) {
     SerializeCpu();
   }
   WriteRflags(rflags);
+}
+
+static void UpdateBootServicesCrc(void) {
+  if (!gBS || !gBS->CalculateCrc32) return;
+  UINT32 zero = 0;
+  UINT32 crc = 0;
+  WriteWp((void*)&gBS->Hdr.CRC32, &zero, sizeof(zero));
+  if (!EFI_ERROR(gBS->CalculateCrc32(gBS, (UINTN)gBS->Hdr.HeaderSize, &crc))) {
+    WriteWp((void*)&gBS->Hdr.CRC32, &crc, sizeof(crc));
+  }
 }
 
 //
@@ -948,13 +962,53 @@ static EFI_STATUS EFIAPI HookedLoadImage(BOOLEAN BootPolicy, EFI_HANDLE ParentIm
   return LoadStatus;
 }
 
-static EFI_STATUS EFIAPI HookedExitBootServices(EFI_HANDLE ImageHandle, UINTN MapKey) {
-  if (!gDeferredFlushed) {
-    DeferredLogStr("[hvix64patch] ExitBootServices flushing log");
+static void UnhookAllBootServices(void) {
+  BOOLEAN changed = FALSE;
+  if (gLoadImageHooked && gOriginalLoadImage) {
+    WriteWp((void*)&gBS->LoadImage, &gOriginalLoadImage, sizeof(gOriginalLoadImage));
+    gLoadImageHooked = FALSE;
+    changed = TRUE;
+  }
+  if (gGetMemoryMapHooked && gOriginalGetMemoryMap) {
+    WriteWp((void*)&gBS->GetMemoryMap, &gOriginalGetMemoryMap, sizeof(gOriginalGetMemoryMap));
+    gGetMemoryMapHooked = FALSE;
+    changed = TRUE;
+  }
+  if (gExitBootServicesHooked && gOriginalExitBootServices) {
+    WriteWp((void*)&gBS->ExitBootServices, &gOriginalExitBootServices, sizeof(gOriginalExitBootServices));
+    gExitBootServicesHooked = FALSE;
+    changed = TRUE;
+  }
+  if (changed) UpdateBootServicesCrc();
+}
+
+static EFI_STATUS EFIAPI HookedGetMemoryMap(
+  UINTN* MemoryMapSize,
+  void* MemoryMap,
+  UINTN* MapKey,
+  UINTN* DescriptorSize,
+  UINT32* DescriptorVersion) {
+  EFI_GET_MEMORY_MAP orig = gOriginalGetMemoryMap;
+  if (!gDeferredFlushed && (gHvixDone || gBlLdrCallCount >= 16)) {
+    if (gHvixDone) {
+      UnhookAllBootServices();
+      DeferredLogStr("[hvix64patch] GetMemoryMap flushing log");
+    } else {
+      if (gGetMemoryMapHooked && orig) {
+        WriteWp((void*)&gBS->GetMemoryMap, &orig, sizeof(orig));
+        gGetMemoryMapHooked = FALSE;
+        UpdateBootServicesCrc();
+      }
+      DeferredLogStr("[hvix64patch] GetMemoryMap flushing log (hvix64 not seen)");
+    }
     FlushDeferredLog();
   }
+  return orig(MemoryMapSize, MemoryMap, MapKey, DescriptorSize, DescriptorVersion);
+}
+
+static EFI_STATUS EFIAPI HookedExitBootServices(EFI_HANDLE ImageHandle, UINTN MapKey) {
   EFI_EXIT_BOOT_SERVICES orig = gOriginalExitBootServices;
-  WriteWp((void*)&gBS->ExitBootServices, &orig, sizeof(orig));
+  UnhookAllBootServices();
   return orig(ImageHandle, MapKey);
 }
 
@@ -984,10 +1038,19 @@ EFI_STATUS EFIAPI DriverEntry(EFI_HANDLE ImageHandle, EFI_SYSTEM_TABLE* SystemTa
   gOriginalLoadImage = gBS->LoadImage;
   EFI_LOAD_IMAGE hook = HookedLoadImage;
   WriteWp((void*)&gBS->LoadImage, &hook, sizeof(hook));
+  gLoadImageHooked = TRUE;
+
+  gOriginalGetMemoryMap = gBS->GetMemoryMap;
+  EFI_GET_MEMORY_MAP gmmHook = HookedGetMemoryMap;
+  WriteWp((void*)&gBS->GetMemoryMap, &gmmHook, sizeof(gmmHook));
+  gGetMemoryMapHooked = TRUE;
 
   gOriginalExitBootServices = (EFI_EXIT_BOOT_SERVICES)gBS->ExitBootServices;
   EFI_EXIT_BOOT_SERVICES ebsHook = HookedExitBootServices;
   WriteWp((void*)&gBS->ExitBootServices, &ebsHook, sizeof(ebsHook));
+  gExitBootServicesHooked = TRUE;
+
+  UpdateBootServicesCrc();
 
   Print(L"[hvix64patch] driver active (runtime hvix64 patcher)\r\n");
   LogStr("[hvix64patch] driver active (runtime hvix64 patcher)");
