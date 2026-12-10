@@ -59,14 +59,14 @@
 
 1. UEFI loader 先加载 `hvix64patch.efi` 驱动，再加载 Windows 的 `bootmgfw.efi`。
 2. 驱动 hook `gBS->LoadImage`；检测到 `bootmgfw.efi` 后，定位其 `ImgArchStartBootApplication` 函数并安装 inline hook。识别只依赖文件路径和函数特征，不再要求固定的 `SizeOfImage`；若同一签名出现多次，则按“保存 rcx/rdx/r8d 到 shadow space”的函数序言选择正确匹配。
-3. `bootmgfw` 启动 `winload.efi` 时，hook 在 `winload!BlLdrLoadImage` 入口安装第二个 inline hook。该函数的参数个数随版本变化（26100.6905 为 9 个，26100.9974 为 17 个），因此 hook 统一按 24 个 64 位参数原样透传，不改动调用方压入的任何栈参数，也兼容以后继续增加参数；第 9 个参数始终是加载结果的输出指针，原函数返回后从它解引用得到 `KLDR_DATA_TABLE_ENTRY`。
-4. `winload` 加载 `hvix64.exe` 后，驱动从 `KLDR_DATA_TABLE_ENTRY` 取得 `DllBase`，在 `.text` 中定位 `mov ecx,0x150`（前邻出现 `0x801b`，且后随 `0x1ae` / `0x650` / `0x651` 调用同一目标函数 `HvSetMsrPolicy`）并解析出 `HvSetMsrPolicy` 的 RVA；随后从 `HvSetMsrPolicy` 指令流动态提取 `.rdata` 范围表、`.data` 策略表与 CPU 掩码表，二分查找 `0x150` / `0x1ae` / `0x650` / `0x651` 对应表项，直接在内存中将策略改为 `0x801B`（Root 读写全透传）、掩码置入 `0x6`（适用全部 Intel CPU），不再依赖固件 `IA32_OVERCLOCKING_STATUS` (`0x195`) 的 UVP 检测分支（详见 [docs/msr-0x150-analysis.md](docs/msr-0x150-analysis.md)）。驱动同时把各 hook 结果、表 RVA 和修改详情写入 ESP 根目录的 `\hvix64patch.log`。
+3. `bootmgfw` 启动 `winload.efi` 时，hook 在 `winload!BlLdrLoadImage` 入口安装第二个 inline hook。该函数的参数个数随版本变化（26100.6905 为 9 个，26100.9974 为 17 个），因此 hook 统一按 20 个 64 位参数原样透传，不改动调用方压入的任何栈参数，也兼容以后继续增加参数；第 9 个参数始终是加载结果的输出指针，原函数返回后从它解引用得到 `KLDR_DATA_TABLE_ENTRY`。完成后立即对 `BlLdrLoadImage` 卸钩。
+4. `winload` 加载 `hvix64.exe` 后，驱动从 `KLDR_DATA_TABLE_ENTRY` 取得 `DllBase`，在 `.text` 中定位 `mov ecx,0x150`（前邻出现 `0x801b`，且后随 `0x1ae` / `0x650` / `0x651` 调用同一目标函数 `HvSetMsrPolicy`）并解析出 `HvSetMsrPolicy` 的 RVA；随后从 `HvSetMsrPolicy` 指令流动态提取 `.rdata` 范围表、`.data` 策略表与 CPU 掩码表，二分查找 `0x150` / `0x1ae` / `0x650` / `0x651` 对应表项，直接在内存中将策略改为 `0x801B`（Root 读写全透传）、掩码置入 `0x6`（适用全部 Intel CPU），不再依赖固件 `IA32_OVERCLOCKING_STATUS` (`0x195`) 的 UVP 检测分支（详见 [docs/msr-0x150-analysis.md](docs/msr-0x150-analysis.md)）。驱动在 `GetMemoryMap` 阶段（生成 `MapKey` 前的固件上下文）将精简日志（`< 2 KB`）写入 ESP 根目录的 `\hvix64patch.log`，在 `ExitBootServices` 中不再执行任何磁盘 I/O。
 5. 补丁发生在镜像加载和签名校验之后，因此不会破坏 `hvix64.exe` 的 PE 签名校验；磁盘文件保持不变。
 
 ## 校验值
 
 ```
-hvix64patch.efi   SHA256: 989a3a7b8cdb510a1d38322343b903eadf1e54d64660a113215a3d7a072efa52
+hvix64patch.efi   SHA256: 9d7d258be6785c8eff0d16eed78337b937c8aaf7f90c8e8a4542217aba1298b5
 hvix64loader.efi  SHA256: fada995a3a6c7785b622b4462b65d70ce8dfa6f36428c05b1f1d4897f5ce91bc
 ```
 `BOOTx64.EFI` 与 `hvix64loader.efi` 内容相同。构建使用 `/Brepro`，相同源码可复现相同哈希。
@@ -90,16 +90,21 @@ hvix64loader.efi  SHA256: fada995a3a6c7785b622b4462b65d70ce8dfa6f36428c05b1f1d48
   - 10.0.26100.9974（本机 / `tests/testfile/hvix64.exe`）：RVA `0x33FB66`
   - 10.0.26100.10068：RVA `0x33FB66`
 - 对 `winload.efi`、`bootmgfw.efi`、`ntoskrnl.exe`、`ci.dll`、`hvax64.exe` 运行同一扫描，均未误报。
-- `winload.efi` 在 4 个版本上验证：`BlLdrLoadImage` 均可由导出表直接定位（26100.1 → `0x1865D4`，4648 → `0x18DD4C`，6901 → `0x1981FC`，9974 → `0x1A0ED8`），且都从入口栈读取第 5～17 个参数；两个调用点（`OslLoadImage` / `BlLdrLoadDll`）的栈参数布局一致。驱动的 24 参数透传覆盖了 9 参（6905）和 17 参（26100 系列）两种 ABI。
+- `winload.efi` 在 4 个版本上验证：`BlLdrLoadImage` 均可由导出表直接定位（26100.1 → `0x1865D4`，4648 → `0x18DD4C`，6901 → `0x1981FC`，9974 → `0x1A0ED8`），且都从入口栈读取第 5～17 个参数；两个调用点（`OslLoadImage` / `BlLdrLoadDll`）的栈参数布局一致。驱动的 20 参数透传覆盖了 9 参（6905）和 17 参（26100 系列）两种 ABI。
 - `bootmgfw.efi` 在 3 个版本上验证签名与序言选择：26100.1（`SizeOfImage=0x2E7000` → `0x1A4990`）、6901（`0x2FE000` → `0x1AAF08`）、9974（`0x33A000` → `0x1CEFFC`）；三个版本均用微软符号服务器 PDB 确认所选函数正是 `ImgArchStartBootApplication`。
 - 22H2 / 23H2 `bootmgfw.efi`：22621.1（`SizeOfImage=0x2BA000` → `0x18CA1C`）、22621.7699（`0x1F7000` → `0xC3B90`），两者均用 PDB 确认所选函数正是 `ImgArchStartBootApplication`。
-- 22H2 / 23H2 `winload.efi`：`BlLdrLoadImage` 在 22621.1 为 `0x17034C`、22621.7699 为 `0xB6D04`，都从入口读取第 5～17 个参数（17 参 ABI），第 9 参为 `OutEntry`；驱动的 24 参透传同样适用。
+- 22H2 / 23H2 `winload.efi`：`BlLdrLoadImage` 在 22621.1 为 `0x17034C`、22621.7699 为 `0xB6D04`，都从入口读取第 5～17 个参数（17 参 ABI），第 9 参为 `OutEntry`；驱动的 20 参透传同样适用。
 - 23H2 `hvix64.exe`（10.0.22621.7699，UUP 增量重建，版本资源与目标版本一致）：扫描到完整调用组，RVA `0x34721A`，结构与 24H2 相同（`mov ecx,0x150` + `0x1ae/0x650/0x651` 同目标调用）；`SizeOfImage=0x402000`，导出 `HvImageInfo` / `VmxBootInfo`。
 - 22H2 RTM `hvix64.exe`（10.0.22621.1）：`SizeOfImage=0x402000`，同样导出 `HvImageInfo` / `VmxBootInfo`，但 MSR `0x150` 使用 `mov ecx,0x150; jmp <共享处理>` 的旧分派，没有 `0x1ae/0x650/0x651` 调用组；驱动按设计跳过，不修改。
 - UUP 增量重建方法：以 26100.1 的 Required ESD / Hyper-V FOD 为基线，取出 LCU 中的 PSFX（`PA31`）前向差分，使用 `UpdateCompression.dll!ApplyDeltaB` 应用（`msdelta.dll` 不支持 PA31），并用差分内嵌的目标 SHA256 校验输出。
 - `src/` 与 `tests/` 均可由 clang 19 + lld-link 编译链接。
 
-此前基于 10.0.26100.6905 的 QEMU/OVMF 流程验证仍适用（驱动加载、`gBS->LoadImage` hook、链式启动），但本次改动后尚未重新在 QEMU/真机上跑完整启动。
+- 已在 QEMU + OVMF（WHPX，Windows 11 26300）虚拟机上完成多配置回归测试，并修复了实机在 `hooked winload!BlLdrLoadImage` 后卡死的风险：
+  - 构建加入 `-mno-mmx -mno-sse -mno-sse2 -mno-avx -mgeneral-regs-only`，反汇编确认零 SSE/XMM 指令生成；
+  - 对 COM1 (`0x3FD`/`0x3F8`) 增加 16550A 寄存器严格探测与超时即停机制，防止无真实串口的机器死等 LPC/eSPI 端口 I/O；
+  - `BlLdrLoadImage` 按路径过滤非 `hvix64.exe` 映像并在完成 `hvix64.exe` patch 后立即卸钩，PE/导出表解析均做边界校验；
+  - 将精简日志（`< 2 KB`）提前至 `gBS->GetMemoryMap` 阶段（`MapKey` 生成前）落盘，并还原全部 `gBS` hook 与刷新 CRC32，`ExitBootServices` 零磁盘 I/O；
+  - 完成 15 轮 WHPX 多配置压力启动（4G/8G/16G、EHCI/xHCI、有/无串口、可写/只读 ESP）以及 2 轮基于真实 FAT16 磁盘镜像的端到端启动至 Windows 11 锁屏界面验证，日志均完整记录 4 个 MSR (`0x150`/`0x1AE`/`0x650`/`0x651`) 策略表修补为 `0x801B`。
 
 尚未在 DC 上实际重启验证 Windows 启动和 XTU 读数，因为该主机承担生产用途且不能重启。首次在 DC 上使用时，请安排在维护窗口，并准备从 U 盘启动或在固件启动菜单选择原 Windows 启动项回退。
 
