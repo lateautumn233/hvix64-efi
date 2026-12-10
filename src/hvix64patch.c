@@ -429,12 +429,18 @@ typedef struct {
   UINT32 UnwindInfoAddress;
 } RUNTIME_FUNCTION;
 
-static NT_HEADERS* PeHeaders(void* ImageBase) {
+static NT_HEADERS* PeHeaders(void* ImageBase, UINTN MaxSize) {
+  if (!IsValidPtr((UINT64)(UINTN)ImageBase)) return NULL;
+  if (MaxSize && MaxSize < sizeof(DOS_HEADER)) return NULL;
   DOS_HEADER* dos = (DOS_HEADER*)ImageBase;
-  if (!dos || dos->e_magic != 0x5A4D) return NULL;
+  if (dos->e_magic != 0x5A4D) return NULL;
+  if (dos->e_lfanew < sizeof(DOS_HEADER) || dos->e_lfanew > 0x4000U) return NULL;
+  if (MaxSize && (UINTN)dos->e_lfanew + sizeof(NT_HEADERS) > MaxSize) return NULL;
   NT_HEADERS* nt = (NT_HEADERS*)((UINT8*)ImageBase + dos->e_lfanew);
   if (nt->Signature != 0x00004550) return NULL;
   if (nt->OptionalHeader.Magic != 0x20B) return NULL;
+  if (nt->OptionalHeader.SizeOfImage < dos->e_lfanew + sizeof(NT_HEADERS)) return NULL;
+  if (nt->OptionalHeader.SizeOfImage > 0x40000000U) return NULL;
   return nt;
 }
 
@@ -448,29 +454,48 @@ static BOOLEAN SectionNameEquals(const UINT8* a, const char* b) {
   return TRUE;
 }
 
-static SECTION_HEADER* FindSection(NT_HEADERS* nt, const char* name) {
-  SECTION_HEADER* sec = (SECTION_HEADER*)((UINT8*)&nt->OptionalHeader + nt->FileHeader.SizeOfOptionalHeader);
+static SECTION_HEADER* FindSection(void* ImageBase, NT_HEADERS* nt, UINT32 ImageSize, const char* name) {
+  if (nt->FileHeader.SizeOfOptionalHeader < sizeof(OPTIONAL_HEADER64)) return NULL;
+  UINTN secOff = (UINTN)((UINT8*)&nt->OptionalHeader - (UINT8*)ImageBase) + nt->FileHeader.SizeOfOptionalHeader;
+  UINTN secBytes = (UINTN)nt->FileHeader.NumberOfSections * sizeof(SECTION_HEADER);
+  if (secOff > ImageSize || secBytes > ImageSize - secOff) return NULL;
+  SECTION_HEADER* sec = (SECTION_HEADER*)((UINT8*)ImageBase + secOff);
   for (UINT16 i = 0; i < nt->FileHeader.NumberOfSections; i++, sec++) {
     if (SectionNameEquals(sec->Name, name)) return sec;
   }
   return NULL;
 }
 
-static void* GetExport(void* ImageBase, const char* Name) {
-  NT_HEADERS* nt = PeHeaders(ImageBase);
+static void* GetExport(void* ImageBase, UINTN MaxSize, const char* Name) {
+  NT_HEADERS* nt = PeHeaders(ImageBase, MaxSize);
   if (!nt) return NULL;
+  if (nt->OptionalHeader.NumberOfRvaAndSizes == 0) return NULL;
+  UINT32 imgLimit = nt->OptionalHeader.SizeOfImage;
+  if (MaxSize && MaxSize < imgLimit) imgLimit = (UINT32)MaxSize;
   UINT32 expRva = nt->OptionalHeader.DataDirectory[0].VirtualAddress;
   UINT32 expSize = nt->OptionalHeader.DataDirectory[0].Size;
   if (!expRva || !expSize) return NULL;
+  if (expRva >= imgLimit || sizeof(EXPORT_DIRECTORY) > imgLimit - expRva) return NULL;
   EXPORT_DIRECTORY* exp = (EXPORT_DIRECTORY*)((UINT8*)ImageBase + expRva);
+  if (exp->NumberOfNames > 65536U || exp->NumberOfFunctions > 65536U) return NULL;
+  if (exp->AddressOfFunctions >= imgLimit || (UINT64)exp->NumberOfFunctions * 4ULL > imgLimit - exp->AddressOfFunctions) return NULL;
+  if (exp->AddressOfNames >= imgLimit || (UINT64)exp->NumberOfNames * 4ULL > imgLimit - exp->AddressOfNames) return NULL;
+  if (exp->AddressOfNameOrdinals >= imgLimit || (UINT64)exp->NumberOfNames * 2ULL > imgLimit - exp->AddressOfNameOrdinals) return NULL;
   UINT32* funcs = (UINT32*)((UINT8*)ImageBase + exp->AddressOfFunctions);
   UINT32* names = (UINT32*)((UINT8*)ImageBase + exp->AddressOfNames);
   UINT16* ords = (UINT16*)((UINT8*)ImageBase + exp->AddressOfNameOrdinals);
   for (UINT32 i = 0; i < exp->NumberOfNames; i++) {
-    const char* n = (const char*)((UINT8*)ImageBase + names[i]);
-    UINTN j = 0; while (Name[j] && n[j] == Name[j]) j++;
-    if (Name[j] == 0 && n[j] == 0) {
-      UINT32 rva = funcs[ords[i]];
+    UINT32 nameRva = names[i];
+    if (nameRva >= imgLimit) continue;
+    const char* n = (const char*)((UINT8*)ImageBase + nameRva);
+    UINT32 maxLen = imgLimit - nameRva;
+    UINT32 j = 0;
+    while (j < maxLen && Name[j] && n[j] == Name[j]) j++;
+    if (j < maxLen && Name[j] == 0 && n[j] == 0) {
+      UINT16 ord = ords[i];
+      if (ord >= exp->NumberOfFunctions) return NULL;
+      UINT32 rva = funcs[ord];
+      if (rva >= imgLimit) return NULL;
       if (rva >= expRva && rva < expRva + expSize) return NULL; // forwarder
       return (UINT8*)ImageBase + rva;
     }
@@ -479,13 +504,16 @@ static void* GetExport(void* ImageBase, const char* Name) {
 }
 
 static void* FindFunctionStart(void* ImageBase, NT_HEADERS* nt, void* Address) {
-  SECTION_HEADER* pd = FindSection(nt, ".pdata");
-  if (!pd) return NULL;
-  UINT32 targetRva = (UINT32)((UINT8*)Address - (UINT8*)ImageBase);
+  UINT32 sizeImage = nt->OptionalHeader.SizeOfImage;
+  SECTION_HEADER* pd = FindSection(ImageBase, nt, sizeImage, ".pdata");
+  if (!pd || pd->VirtualAddress >= sizeImage || pd->VirtualSize > sizeImage - pd->VirtualAddress) return NULL;
+  UINTN addrOff = (UINTN)((UINT8*)Address - (UINT8*)ImageBase);
+  if (addrOff >= sizeImage) return NULL;
+  UINT32 targetRva = (UINT32)addrOff;
   RUNTIME_FUNCTION* rf = (RUNTIME_FUNCTION*)((UINT8*)ImageBase + pd->VirtualAddress);
   UINT32 count = pd->VirtualSize / sizeof(RUNTIME_FUNCTION);
   for (UINT32 i = 0; i < count; i++) {
-    if (rf[i].BeginAddress <= targetRva && targetRva < rf[i].EndAddress) {
+    if (rf[i].BeginAddress <= targetRva && targetRva < rf[i].EndAddress && rf[i].BeginAddress < sizeImage) {
       return (UINT8*)ImageBase + rf[i].BeginAddress;
     }
   }
@@ -493,12 +521,13 @@ static void* FindFunctionStart(void* ImageBase, NT_HEADERS* nt, void* Address) {
 }
 
 static UINT32 FindFunctionSize(void* ImageBase, NT_HEADERS* nt, UINT32 TargetRva) {
-  SECTION_HEADER* pd = FindSection(nt, ".pdata");
-  if (!pd) return 0;
+  UINT32 sizeImage = nt->OptionalHeader.SizeOfImage;
+  SECTION_HEADER* pd = FindSection(ImageBase, nt, sizeImage, ".pdata");
+  if (!pd || pd->VirtualAddress >= sizeImage || pd->VirtualSize > sizeImage - pd->VirtualAddress) return 0;
   RUNTIME_FUNCTION* rf = (RUNTIME_FUNCTION*)((UINT8*)ImageBase + pd->VirtualAddress);
   UINT32 count = pd->VirtualSize / sizeof(RUNTIME_FUNCTION);
   for (UINT32 i = 0; i < count; i++) {
-    if (rf[i].BeginAddress <= TargetRva && TargetRva < rf[i].EndAddress) {
+    if (rf[i].BeginAddress <= TargetRva && TargetRva < rf[i].EndAddress && rf[i].EndAddress <= sizeImage) {
       return rf[i].EndAddress - TargetRva;
     }
   }
@@ -575,8 +604,8 @@ typedef struct {
   UINT32 SizeOfImage;
 } KLDR_ENTRY_MIN;
 
-static BOOLEAN LooksLikeHvix64(void* ImageBase, NT_HEADERS* nt) {
-  if (GetExport(ImageBase, "HvImageInfo") || GetExport(ImageBase, "VmxBootInfo")) return TRUE;
+static BOOLEAN LooksLikeHvix64(void* ImageBase, UINTN MaxSize, NT_HEADERS* nt) {
+  if (GetExport(ImageBase, MaxSize, "HvImageInfo") || GetExport(ImageBase, MaxSize, "VmxBootInfo")) return TRUE;
   // Fallback: older/hidden-export builds still keep this image layout.
   return nt->OptionalHeader.SizeOfImage == 0x415000;
 }
@@ -613,22 +642,22 @@ static BOOLEAN PatchHvix64(void* EntryPtr) {
     DeferredLogHex("[hvix64patch] loaded entry has null/invalid DllBase, entry ", (UINT64)(UINTN)EntryPtr);
     return FALSE;
   }
-  NT_HEADERS* nt = PeHeaders(e->DllBase);
+  NT_HEADERS* nt = PeHeaders(e->DllBase, e->SizeOfImage);
   if (!nt) {
     DeferredLogHex("[hvix64patch] loaded image has invalid PE headers, base ", (UINT64)(UINTN)e->DllBase);
     return FALSE;
   }
-  if (!LooksLikeHvix64(e->DllBase, nt)) return FALSE;
+  if (!LooksLikeHvix64(e->DllBase, e->SizeOfImage, nt)) return FALSE;
   if (e->DllBase == gPatchedHvixBase) {
     DeferredLogHex("[hvix64patch] hvix64.exe already patched at base ", (UINT64)(UINTN)e->DllBase);
     return TRUE;
   }
   DeferredLogHex("[hvix64patch] hvix64 image base ", (UINT64)(UINTN)e->DllBase);
 
-  SECTION_HEADER* text = FindSection(nt, ".text");
+  UINT32 sizeImage = nt->OptionalHeader.SizeOfImage;
+  SECTION_HEADER* text = FindSection(e->DllBase, nt, sizeImage, ".text");
   if (!text) { DeferredLogStr("[hvix64patch] hvix64 .text not found"); return TRUE; }
 
-  UINT32 sizeImage = nt->OptionalHeader.SizeOfImage;
   UINT32 textRva = text->VirtualAddress;
   UINT32 textSize = text->VirtualSize ? text->VirtualSize : text->SizeOfRawData;
   if (textRva >= sizeImage) {
@@ -725,7 +754,7 @@ static EFI_STATUS EFIAPI HookedBlLdrLoadImage(HV_LDR_ARG_LIST) {
 
 static EFI_STATUS PatchWinload(void* ImageBase) {
   LogHex("[hvix64patch] winload image base ", (UINT64)ImageBase);
-  void* fn = GetExport(ImageBase, "BlLdrLoadImage");
+  void* fn = GetExport(ImageBase, 0, "BlLdrLoadImage");
   if (!fn) {
     LogStr("[hvix64patch] winload!BlLdrLoadImage not found");
     return EFI_NOT_FOUND;
@@ -765,10 +794,11 @@ static BOOLEAN LooksLikeBootAppStart(void* Fn) {
 
 static BOOLEAN PatchBootmgfw(void* ImageBase, UINTN ImageSize) {
   LogHex("[hvix64patch] bootmgfw image base ", (UINT64)ImageBase);
-  NT_HEADERS* nt = PeHeaders(ImageBase);
+  NT_HEADERS* nt = PeHeaders(ImageBase, ImageSize);
   if (!nt) return FALSE;
   static const UINT8 sig[] = {0x41, 0xB8, 0x09, 0x00, 0x00, 0xD0};
   UINT32 size = nt->OptionalHeader.SizeOfImage;
+  if (ImageSize && ImageSize < size) size = (UINT32)ImageSize;
   void* firstStart = NULL;
   void* chosen = NULL;
   UINT32 off = 0;
@@ -793,7 +823,6 @@ static BOOLEAN PatchBootmgfw(void* ImageBase, UINTN ImageSize) {
   InstallHook(chosen, (void*)&HookedBootApp, gBootAppBackup);
   Print(L"[hvix64patch] hooked bootmgfw!ImgArchStartBootApplication\r\n");
   LogHex("[hvix64patch] hooked bootmgfw entry ", (UINT64)chosen);
-  (void)ImageSize;
   return TRUE;
 }
 
@@ -829,7 +858,7 @@ static EFI_STATUS EFIAPI HookedLoadImage(BOOLEAN BootPolicy, EFI_HANDLE ParentIm
       /* An unnamed (source-buffer) image reached through our loader is
          bootmgfw; do not misidentify winload, which also carries the
          ImgArchStartBootApplication signature. */
-      BOOLEAN probeUnnamed = !haveName && !GetExport(li->ImageBase, "BlLdrLoadImage");
+      BOOLEAN probeUnnamed = !haveName && !GetExport(li->ImageBase, (UINTN)li->ImageSize, "BlLdrLoadImage");
       if (isBootmgfwName || probeUnnamed) {
         PatchBootmgfw(li->ImageBase, (UINTN)li->ImageSize);
       }

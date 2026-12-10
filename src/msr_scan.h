@@ -100,32 +100,32 @@ static HV_U32 HvCallTargetRva(const HV_U8* ImageBase, const HV_U8* call) {
  * not a recognized `call rel32`.
  */
 static const HV_U8* HvCallAfterMovEcx(const HV_U8* p, HV_U32 remaining) {
-  if (remaining < 1) return 0;
+  if (remaining < 5) return 0;
 
   /* call directly after the mov */
   if (p[0] == 0xE8) return p;
 
   /* REX 0F B7 /r -> movzx r32, r/m16 (mod = register, no displacement) */
-  if (remaining >= 5 && p[0] >= 0x40 && p[0] <= 0x4F && p[1] == 0x0F && p[2] == 0xB7) {
+  if (remaining >= 9 && p[0] >= 0x40 && p[0] <= 0x4F && p[1] == 0x0F && p[2] == 0xB7) {
     if (p[4] == 0xE8) return p + 4;
     return 0;
   }
 
   /* 0F B7 /r -> movzx r32, r/m16 (no REX prefix) */
-  if (remaining >= 4 && p[0] == 0x0F && p[1] == 0xB7) {
+  if (remaining >= 8 && p[0] == 0x0F && p[1] == 0xB7) {
     if (p[3] == 0xE8) return p + 3;
     return 0;
   }
 
   /* mov edx/esi/edi, 0x801b */
-  if (remaining >= 6 && (p[0] == 0xBA || p[0] == 0xBE || p[0] == 0xBF) &&
+  if (remaining >= 10 && (p[0] == 0xBA || p[0] == 0xBE || p[0] == 0xBF) &&
       p[1] == 0x1B && p[2] == 0x80 && p[3] == 0x00 && p[4] == 0x00) {
     if (p[5] == 0xE8) return p + 5;
     return 0;
   }
 
   /* REX + mov r32, 0x801b */
-  if (remaining >= 7 && p[0] >= 0x40 && p[0] <= 0x4F &&
+  if (remaining >= 11 && p[0] >= 0x40 && p[0] <= 0x4F &&
       p[1] >= 0xB8 && p[1] <= 0xBF &&
       p[2] == 0x1B && p[3] == 0x80 && p[4] == 0x00 && p[5] == 0x00) {
     if (p[6] == 0xE8) return p + 6;

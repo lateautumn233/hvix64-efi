@@ -88,7 +88,7 @@ static void BuildFakeHvix64(void) {
   p[FAKE_NT + 0] = 'P'; p[FAKE_NT + 1] = 'E'; p[FAKE_NT + 2] = 0; p[FAKE_NT + 3] = 0;
   W16(p + FAKE_NT + 4, 0x8664);       /* Machine */
   W16(p + FAKE_NT + 6, 3);            /* NumberOfSections */
-  W16(p + FAKE_NT + 16, 0xF0);        /* SizeOfOptionalHeader */
+  W16(p + FAKE_NT + 20, 0xF0);        /* SizeOfOptionalHeader */
 
   /* Optional header (PE32+) */
   W16(p + FAKE_OPT + 0, 0x20B);
