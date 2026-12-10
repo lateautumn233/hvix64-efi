@@ -190,7 +190,7 @@ static UINTN AppendLogHex(char* buf, UINTN n, UINTN capacity, UINT64 value) {
 // 16550A UART was probed at DriverEntry, and flushed to \hvix64patch.log in
 // ExitBootServices (back in Firmware Context).
 //
-static char gDeferredLog[32768];
+static char gDeferredLog[4096];
 static UINTN gDeferredLogLen = 0;
 static BOOLEAN gDeferredFlushed = FALSE;
 static BOOLEAN gSerialPresent = FALSE;
@@ -611,10 +611,10 @@ static EFI_STATUS EFIAPI HookedBootApp(void* AppEntry, void* ImageBase, UINT32 I
 #define HV_LDR_ARG_LIST \
   UINT64 a1, UINT64 a2, UINT64 a3, UINT64 a4, UINT64 a5, UINT64 a6, UINT64 a7, UINT64 a8, \
   UINT64 a9, UINT64 a10, UINT64 a11, UINT64 a12, UINT64 a13, UINT64 a14, UINT64 a15, UINT64 a16, \
-  UINT64 a17, UINT64 a18, UINT64 a19, UINT64 a20, UINT64 a21, UINT64 a22, UINT64 a23, UINT64 a24
+  UINT64 a17, UINT64 a18, UINT64 a19, UINT64 a20
 #define HV_LDR_ARG_FWD \
   a1, a2, a3, a4, a5, a6, a7, a8, a9, a10, a11, a12, a13, a14, a15, a16, \
-  a17, a18, a19, a20, a21, a22, a23, a24
+  a17, a18, a19, a20
 
 typedef EFI_STATUS (EFIAPI *BL_LDR_LOAD_IMAGE)(HV_LDR_ARG_LIST);
 
@@ -622,10 +622,7 @@ static void* gBlLdrEntry = NULL;
 static UINT8 gBlLdrBackup[sizeof(gHookTemplate)] = {0};
 static void* gPatchedHvixBase = NULL;
 static UINTN gBlLdrCallCount = 0;
-static UINTN gBlLdrLoggedCallCount = 0;
-static BOOLEAN gBlLdrTraceLimitLogged = FALSE;
-
-#define BL_LDR_TRACE_LIMIT 128
+static BOOLEAN gHvixDone = FALSE;
 
 typedef struct {
   UINT8  pad0[0x30];
@@ -633,6 +630,28 @@ typedef struct {
   void*  EntryPoint;
   UINT32 SizeOfImage;
 } KLDR_ENTRY_MIN;
+
+static BOOLEAN PathCouldBeHvix64(UINT64 pathPtr) {
+  if (!IsValidPtr(pathPtr)) return TRUE;
+  const CHAR16* s = (const CHAR16*)(UINTN)pathPtr;
+  CHAR16 buf[260];
+  UINTN len = 0;
+  while (len < 259) {
+    CHAR16 c = s[len];
+    if (c == 0) break;
+    if (c < 0x20 || c > 0x7E) return TRUE;
+    buf[len++] = c;
+  }
+  if (len == 0 || (len == 259 && s[len] != 0)) return TRUE;
+  buf[len] = 0;
+  if (StrEndsWith(buf, L"hvix64.exe")) return TRUE;
+  if (StrEndsWith(buf, L".dll") || StrEndsWith(buf, L".sys") ||
+      StrEndsWith(buf, L".exe") || StrEndsWith(buf, L".efi") ||
+      StrEndsWith(buf, L".nls") || StrEndsWith(buf, L".bin")) {
+    return FALSE;
+  }
+  return TRUE;
+}
 
 static BOOLEAN LooksLikeHvix64(void* ImageBase, UINTN MaxSize, NT_HEADERS* nt) {
   if (GetExport(ImageBase, MaxSize, "HvImageInfo") || GetExport(ImageBase, MaxSize, "VmxBootInfo")) return TRUE;
@@ -753,7 +772,6 @@ static EFI_STATUS EFIAPI HookedBlLdrLoadImage(HV_LDR_ARG_LIST) {
   UninstallHook(gBlLdrEntry, gBlLdrBackup);
   if (callNo == 1) DeferredLogStr("[hvix64patch] BlLdrLoadImage hook entered");
   EFI_STATUS st = ((BL_LDR_LOAD_IMAGE)gBlLdrEntry)(HV_LDR_ARG_FWD);
-  InstallHook(gBlLdrEntry, (void*)&HookedBlLdrLoadImage, gBlLdrBackup);
 
   UINT32 ntStatus = (UINT32)st;
   BOOLEAN ok = ((INT32)ntStatus >= 0);
@@ -761,24 +779,24 @@ static EFI_STATUS EFIAPI HookedBlLdrLoadImage(HV_LDR_ARG_LIST) {
   UINT64 imageBase = 0;
   UINT32 imageSize = 0;
   BOOLEAN hvixCandidate = FALSE;
-  if (ok && IsValidPtr(a9)) {
+  if (ok && IsValidPtr(a9) && PathCouldBeHvix64(a3)) {
     entry = (UINT64)*(void**)(UINTN)a9;
     if (IsValidPtr(entry)) {
       KLDR_ENTRY_MIN* loaded = (KLDR_ENTRY_MIN*)(UINTN)entry;
       imageBase = (UINT64)(UINTN)loaded->DllBase;
       imageSize = loaded->SizeOfImage;
       hvixCandidate = PatchHvix64((void*)(UINTN)entry);
+      if (hvixCandidate) {
+        gHvixDone = TRUE;
+        LogBlLdrCall(callNo, ntStatus, a9, entry, imageBase, imageSize, hvixCandidate);
+        DeferredLogStr("[hvix64patch] unhooked winload!BlLdrLoadImage");
+      }
     }
   }
 
-  if (gBlLdrLoggedCallCount < BL_LDR_TRACE_LIMIT || hvixCandidate) {
-    if (gBlLdrLoggedCallCount < BL_LDR_TRACE_LIMIT) gBlLdrLoggedCallCount++;
-    LogBlLdrCall(callNo, ntStatus, a9, entry, imageBase, imageSize, hvixCandidate);
-  } else if (!gBlLdrTraceLimitLogged) {
-    gBlLdrTraceLimitLogged = TRUE;
-    DeferredLogStr("[hvix64patch] BlLdrLoadImage trace capped at 128 calls");
+  if (!gHvixDone) {
+    InstallHook(gBlLdrEntry, (void*)&HookedBlLdrLoadImage, gBlLdrBackup);
   }
-
   return st;
 }
 
@@ -827,10 +845,9 @@ static EFI_STATUS PatchWinload(void* ImageBase) {
 
 static EFI_STATUS EFIAPI HookedBootApp(void* AppEntry, void* ImageBase, UINT32 ImageSize, UINT32 BootOption, void* ReturnArguments) {
   UninstallHook(gBootAppEntry, gBootAppBackup);
+  gHvixDone = FALSE;
   gPatchedHvixBase = NULL;
   gBlLdrCallCount = 0;
-  gBlLdrLoggedCallCount = 0;
-  gBlLdrTraceLimitLogged = FALSE;
   gDeferredLogLen = 0;
   gDeferredFlushed = FALSE;
   PatchWinloadEx(ImageBase, ImageSize, TRUE);
